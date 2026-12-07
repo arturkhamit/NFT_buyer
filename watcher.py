@@ -1,0 +1,141 @@
+"""Gift watcher: polls the star gift list from the owner's account and hands gifts to buyer."""
+import asyncio
+import logging
+import os
+import sys
+from datetime import UTC, datetime
+
+from telethon import TelegramClient, errors
+from telethon.tl import functions, types
+from telethon.tl.types import payments
+
+import buyer
+import config
+import db
+
+log = logging.getLogger("watcher")
+
+POLL_SECONDS = 3
+SESSION = "owner"
+
+# Last list from Telegram; reused on StarGiftsNotModified so open gifts keep being retried.
+_cache: dict = {"hash": 0, "gifts": []}
+
+
+def make_client() -> TelegramClient:
+    old = os.umask(0o077)  # session file is created by the constructor
+    try:
+        client = TelegramClient(SESSION, config.API_ID, config.API_HASH, flood_sleep_threshold=0, request_retries=1)
+    finally:
+        os.umask(old)
+    _chmod_session()
+    return client
+
+
+def _chmod_session() -> None:
+    try:
+        os.chmod(SESSION + ".session", 0o600)
+    except FileNotFoundError:
+        pass
+
+
+def _scarcity(g):
+    total = getattr(g, "availability_total", None)
+    return (total is None, total or 0)  # most scarce first, unlimited last
+
+
+async def _fetch(client) -> list:
+    res = await client(functions.payments.GetStarGiftsRequest(hash=_cache["hash"]))
+    if isinstance(res, payments.StarGifts):
+        _cache["hash"], _cache["gifts"] = res.hash, list(res.gifts)
+    elif not _cache["gifts"]:  # NotModified without a cache (should not happen): ask for the full list again
+        _cache["hash"] = 0
+    return _cache["gifts"]
+
+
+async def _handle(pool, bot, client, g, state) -> None:
+    gid = g.id
+    if not isinstance(g, types.StarGift) or g.sold_out or not (g.limited or g.auction):
+        await db.set_gifts(pool, [gid], "done")
+        return
+    if g.auction:
+        await db.set_gifts(pool, [gid], "done")  # first: a crash after this must not notify twice
+        for user_id in await db.auto_users(pool):
+            await buyer.notify(bot, user_id, f"Аукцион: подарок {g.title or gid}. Автопокупка его не покупает, "
+                                             f"участвуйте вручную.")
+        return
+    if g.locked_until_date is not None and g.locked_until_date > datetime.now(UTC):
+        if state is None:
+            await db.set_gifts(pool, [gid], "open")
+        return
+    if config.DRY_RUN:
+        await db.set_gifts(pool, [gid], "done")
+        route = "owner (Premium)" if g.require_premium else "bot"
+        note = ", но бюджет 0: не купил бы" if g.require_premium and config.OWNER_STARS_BUDGET <= 0 else ""
+        await buyer.alert(bot, f"DRY_RUN: купил бы подарок {g.title or gid} (id {gid}) за {g.stars} ⭐, "
+                               f"маршрут {route}{note}.")
+        return
+    if state is None:
+        await db.set_gifts(pool, [gid], "open")
+    await buyer.buy_gift(pool, bot, client, g)  # stays 'open' until sold out or gone
+
+
+async def tick(pool, bot, client) -> None:
+    gifts = await _fetch(client)
+    states = await db.gift_states(pool)
+    if not states:
+        if gifts:  # first ever run: remember everything, buy nothing
+            await db.set_gifts(pool, [g.id for g in gifts], "done")
+        return
+    gone = [i for i, s in states.items() if s == "open" and i not in {g.id for g in gifts}]
+    if gone:
+        await db.set_gifts(pool, gone, "done")
+    buyer.new_tick()
+    for g in sorted(gifts, key=_scarcity):
+        if states.get(g.id) == "done":
+            continue
+        try:
+            await _handle(pool, bot, client, g, states.get(g.id))
+        except Exception:
+            log.exception("gift %s failed", getattr(g, "id", "?"))
+
+
+async def run(pool, bot, client) -> None:
+    await client.connect()
+    try:
+        _chmod_session()
+        if not await client.is_user_authorized():
+            await buyer.alert(bot, "Watcher: сессия Telethon не авторизована. Выполните `python watcher.py login`.")
+            return
+        me = await client.get_me()
+        if me.id != config.OWNER_ID:
+            await buyer.alert(bot, "Watcher: сессия Telethon принадлежит не владельцу (id не совпадает). Остановлен.")
+            return
+        if not getattr(me, "premium", False):
+            await buyer.alert(bot, "Watcher: у аккаунта нет Telegram Premium; Premium-подарки купить не получится.")
+        while True:
+            delay = POLL_SECONDS
+            try:
+                await tick(pool, bot, client)
+            except errors.FloodError as e:
+                delay = max(delay, getattr(e, "seconds", 60) + 1)
+                log.warning("flood wait on gift list: %s s", delay)
+            except Exception:
+                log.exception("tick failed")
+            await asyncio.sleep(delay)
+    finally:
+        await client.disconnect()
+
+
+async def _login() -> None:
+    client = make_client()
+    await client.start()  # interactive: phone, code, 2FA
+    _chmod_session()
+    await client.disconnect()
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["login"]:
+        asyncio.run(_login())
+    else:
+        sys.exit("usage: python watcher.py login")
