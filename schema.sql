@@ -12,6 +12,14 @@ BEGIN
     IF EXISTS (SELECT 1 FROM users WHERE stars < 0) THEN
         RAISE EXCEPTION 'users.stars has negative values; fix them manually before migrating';
     END IF;
+    -- A legacy column we do not know that is NOT NULL without a default would make every new user insert fail.
+    IF EXISTS (
+        SELECT 1 FROM pg_attribute
+        WHERE attrelid = 'users'::regclass AND attnum > 0 AND NOT attisdropped AND attnotnull
+          AND NOT atthasdef AND attidentity = '' AND attgenerated = '' AND attname NOT IN ('user_id', 'stars')
+    ) THEN
+        RAISE EXCEPTION 'users has an extra NOT NULL column without a default; fix it manually before migrating';
+    END IF;
     IF (SELECT atttypid FROM pg_attribute WHERE attrelid = 'users'::regclass AND attname = 'user_id')
        <> 'int8'::regtype THEN
         ALTER TABLE users ALTER COLUMN user_id TYPE BIGINT;

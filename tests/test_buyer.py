@@ -178,18 +178,24 @@ async def test_send_owner_verification_needed_is_unknown():
     assert await buyer.send_owner(c, mk(stars=50)) == "unknown"
 
 
-@pytest.mark.parametrize("code", sorted(buyer.OWNER_REFUSALS))
-async def test_send_owner_allowlisted_generic_rpc_error_is_failed(code):
-    c = client_with(form(), errors.BadRequestError(None, code, 400))
-    assert await buyer.send_owner(c, mk(stars=50)) == "failed"
-    assert len(c.sent) == 1
+@pytest.mark.parametrize("exc", [
+    errors.BadRequestError(None, "STARGIFT_USAGE_LIMITED", 400),  # the old allowlist
+    errors.BadRequestError(None, "BALANCE_TOO_LOW", 400),
+    errors.FloodWaitError(None, 30),
+    errors.PeerIdInvalidError(None),
+])
+async def test_send_owner_every_error_after_send_is_unknown(exc):
+    # Telethon may resend SendStarsForm itself, so nothing after the send proves "not charged".
+    c = client_with(form(), exc)
+    assert await buyer.send_owner(c, mk(stars=50)) == "unknown"
+    assert len(c.sent) == 1 and not buyer.is_paused("bot")
 
 
-async def test_send_owner_generated_error_class_is_recognised():
+async def test_send_owner_generated_error_class_is_recognised_before_send():
     # PeerIdInvalidError has class-level message 'BAD_REQUEST'; the code must come from the class.
     e = errors.PeerIdInvalidError(None)
-    assert e.message != "PEER_ID_INVALID"
-    assert await buyer.send_owner(client_with(form(), e), mk(stars=50)) == "failed"
+    out = await buyer.send_owner(client_with(e, OK), mk(stars=50))
+    assert out == "failed" and out.detail == "PEER_ID_INVALID"
 
 
 async def test_send_owner_unlisted_rpc_error_after_send_is_unknown():
@@ -217,16 +223,14 @@ async def test_send_owner_any_failure_before_send_is_failed(exc):
     assert c.sent == []
 
 
-@pytest.mark.parametrize("phase", ["form", "send"])
-async def test_send_owner_flood_is_released_and_pauses_owner_only(phase):
-    flood = errors.FloodWaitError(None, 30)
-    c = client_with(flood, OK) if phase == "form" else client_with(form(), flood)
+async def test_send_owner_flood_before_send_is_released_and_pauses_owner_only():
+    c = client_with(errors.FloodWaitError(None, 30), OK)
     assert await buyer.send_owner(c, mk(stars=50)) == "released"
     assert buyer.is_paused("owner") and not buyer.is_paused("bot")
 
 
-async def test_send_owner_balance_too_low_is_released():
-    c = client_with(form(), errors.BadRequestError(None, "BALANCE_TOO_LOW", 400))
+async def test_send_owner_balance_too_low_before_send_is_released():
+    c = client_with(errors.BadRequestError(None, "BALANCE_TOO_LOW", 400), OK)
     out = await buyer.send_owner(c, mk(stars=50))
     assert out == "released" and out.detail == "BALANCE_TOO_LOW"
 
@@ -329,6 +333,8 @@ async def test_unknown_alerts_with_purchase_id_and_stops_route(fdb):
     assert f.statuses() == ["unknown"] and bot.send_gift.await_count == 1
     (call,) = bot.send_message.await_args_list
     assert call.args[0] == OWNER and "#1" in call.args[1]
+    assert buyer.is_paused("bot")
+    buyer._paused_until.clear()
     # other gifts on the same route are not tried in this tick, but are in the next
     await buyer.buy_gift(None, bot, client_with(), mk(id=2))
     assert len(f.rows) == 1
@@ -430,7 +436,7 @@ async def test_per_user_remains_zero_buys_nothing(fdb):
 
 async def test_owner_failed_stops_gift(fdb):
     f = fdb([OWNER], copies=5)
-    c = client_with(form(), errors.BadRequestError(None, "STARGIFT_USAGE_LIMITED", 400))
+    c = client_with(form(49), OK)  # price mismatch: refused before anything is sent
     await buyer.buy_gift(None, bot_with(True), c, mk(stars=50, require_premium=True))
     assert f.statuses() == ["failed"]
 
@@ -446,6 +452,26 @@ async def test_owner_unknown_alerts_and_never_credits(fdb):
 
 async def test_owner_flood_released(fdb):
     f = fdb([OWNER], copies=5)
-    c = client_with(form(), errors.FloodWaitError(None, 20))
+    c = client_with(errors.FloodWaitError(None, 20), OK)
     await buyer.buy_gift(None, bot_with(True), c, mk(stars=50, require_premium=True))
     assert f.statuses() == ["released"] and buyer.is_paused("owner")
+
+
+async def test_unknown_pauses_route_beyond_the_tick(fdb):
+    fdb([1, 2])
+    await buyer.buy_gift(None, bot_with(RuntimeError("down")), client_with(), mk())
+    buyer.new_tick()
+    assert buyer.is_paused("bot") and not buyer.is_paused("owner")
+    assert buyer._paused_until["bot"] - __import__("time").monotonic() > buyer.UNKNOWN_PAUSE - 5
+
+
+async def test_send_bot_form_submit_duplicate_is_unknown():
+    out = await buyer.send_bot(bot_with(tg(aio.TelegramBadRequest, "Bad Request: FORM_SUBMIT_DUPLICATE")), 5, mk())
+    assert out == "unknown"
+
+
+async def test_notify_and_alert_use_short_timeout():
+    bot = bot_with(True)
+    await buyer.notify(bot, 5, "x")
+    await buyer.alert(bot, "y")
+    assert [c.kwargs["request_timeout"] for c in bot.send_message.await_args_list] == [5, 5]

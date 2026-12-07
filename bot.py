@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import logging
+import os
 import re
 
 from aiogram import Bot, Dispatcher, F, types
@@ -19,9 +20,12 @@ PAYLOAD = "topup"
 MIN_TOPUP, MAX_TOPUP = 1, 10000
 INT32_MAX = 2**31 - 1
 INT64_MAX = 2**63 - 1
+MAX_COPIES = 100  # one user with huge `copies` must not make every tick retry for thousands of rounds
+_stopping = False  # set on normal shutdown so the lock-lost handler stays quiet
 
 dp = Dispatcher()
-dp.message.filter(F.chat.type == "private")
+# Payment service messages are processed whatever the chat type; everything else is private only.
+dp.message.filter((F.chat.type == "private") | F.successful_payment | F.refunded_payment)
 
 
 class Form(StatesGroup):
@@ -42,7 +46,7 @@ def _is_owner(message: types.Message) -> bool:
 async def notify(bot: Bot, chat_id: int, text: str) -> None:
     """Best-effort message: a failure (e.g. owner never pressed /start) is only logged."""
     try:
-        await bot.send_message(chat_id, text)
+        await bot.send_message(chat_id, text, request_timeout=5)
     except Exception as e:
         log.warning("notify to %s failed: %s", chat_id, type(e).__name__)
 
@@ -61,6 +65,13 @@ async def clear_state_on_command(handler, message: types.Message, data: dict):
 
 
 # Registration order matters: payment first, amount-state handler last.
+async def _reply(message: types.Message, text: str) -> None:
+    try:
+        await message.answer(text)
+    except Exception as e:  # the money is already booked; a failed reply must not fail the handler
+        log.warning("reply failed: %s", type(e).__name__)
+
+
 @dp.message(F.successful_payment)
 async def process_successful_payment(message: types.Message, bot: Bot, pool):
     payment = message.successful_payment
@@ -76,18 +87,38 @@ async def process_successful_payment(message: types.Message, bot: Bot, pool):
             f"ОПЛАТА НЕ ЗАЧИСЛЕНА: user {user_id}, {amount} Stars, charge_id {charge_id}. "
             "Деньги получены, баланс не пополнен: разберитесь вручную.",
         )
-        with contextlib.suppress(Exception):
-            await message.answer(
-                f"Платёж получен, но зачисление не удалось. Владелец уведомлён. charge_id: {charge_id}"
-            )
+        await _reply(message, f"Платёж получен, но зачисление не удалось. Владелец уведомлён. charge_id: {charge_id}")
         return
     if not new:
-        await message.answer(f"Этот платёж уже был зачислен. charge_id: {charge_id}")
+        await _reply(message, f"Этот платёж уже был зачислен. charge_id: {charge_id}")
         return
-    await message.answer(
+    await _reply(
+        message,
         f"Платёж зачислен: {amount} Stars.\ncharge_id: {charge_id}\n"
-        "Сохраните charge_id: он нужен для возврата."
+        "Сохраните charge_id: он нужен для возврата.",
     )
+
+
+@dp.message(F.refunded_payment)
+async def process_refunded_payment(message: types.Message, bot: Bot, pool):
+    """Telegram refunded a payment (possibly outside /refund): take the Stars back from the balance."""
+    charge_id = message.refunded_payment.telegram_payment_charge_id
+    try:
+        rec = await db.external_refund(pool, charge_id)
+        if rec is None:
+            if await db.payment_status(pool, charge_id) is None:
+                await alert_owner(bot, f"Telegram вернул платёж {charge_id}, которого нет в учёте (старый платёж?). "
+                                       "Проверьте вручную.")
+            return  # already processed (e.g. by /refund)
+    except Exception:
+        log.exception("external_refund failed for %s", charge_id)
+        await alert_owner(bot, f"ВОЗВРАТ НЕ УЧТЁН: charge_id {charge_id}. Telegram вернул платёж, баланс не "
+                               "списан. Разберитесь вручную.")
+        return
+    if rec["shortfall"]:
+        await alert_owner(bot, f"Telegram вернул платёж {charge_id} (user {rec['user_id']}, {rec['amount']} Stars), "
+                               f"но на балансе не хватило {rec['shortfall']} Stars: списано только остаток, "
+                               "автопокупка выключена.")
 
 
 @dp.pre_checkout_query()
@@ -144,6 +175,9 @@ async def cmd_auto(message: types.Message, command: CommandObject, pool):
         )
         return
     price, supply, copies = vals
+    if copies > MAX_COPIES:
+        await message.answer(f"Слишком много штук: максимум {MAX_COPIES} каждого подарка.")
+        return
     await db.set_auto(pool, message.from_user.id, price, supply, copies)
     text = (
         f"Автопокупка включена: цена до {price}, тираж до {supply}, по {copies} шт. каждого подарка.\n"
@@ -177,6 +211,7 @@ async def cmd_status(message: types.Message, bot: Bot, pool, watcher_task=None):
         f"Обязательства перед людьми: {b['liabilities']} Stars",
         f"Потрачено личных Stars владельца: {b['owner_spent']} (бюджет {config.OWNER_STARS_BUDGET})",
         f"Покупок в статусе unknown: {b['unknowns']}",
+        f"Возвратов в статусе refunding: {b['refunding']}",
     ]
     try:
         have = (await bot.get_my_star_balance()).amount
@@ -254,6 +289,7 @@ async def topup_amount(message: types.Message, bot: Bot, state: FSMContext):
         title="Stars в боте",
         description=f"Пополнение баланса на {amount} Stars",
         payload=PAYLOAD,
+        start_parameter="topup",
         currency="XTR",
         prices=[LabeledPrice(label="Stars", amount=amount)],
     )
@@ -269,28 +305,75 @@ async def _run_watcher(pool, bot: Bot, client) -> None:
         await alert_owner(bot, f"Watcher упал ({type(e).__name__}). Платежи работают, покупки нет. Смотрите логи.")
 
 
+def _lock_lost(_conn) -> None:
+    """Termination listener of the advisory-lock connection: without the lock a second instance may start."""
+    if not _stopping:
+        log.critical("advisory lock connection lost; exiting")
+        os._exit(1)
+
+
+async def reconcile_payments(pool, bot: Bot) -> int:
+    """Credit Stars payments that Telegram took but we never booked (crash between payment and credit).
+
+    StarTransaction.id equals telegram_payment_charge_id for incoming payments, and equals the original id for
+    refund transactions (outgoing, `receiver` set). credit_payment is idempotent. Returns the number newly credited.
+    """
+    txs, offset = [], 0
+    while True:
+        page = (await bot.get_star_transactions(offset=offset, limit=100)).transactions
+        txs += page
+        if len(page) < 100:
+            break
+        offset += len(page)
+    refunded = {t.id for t in txs if t.receiver is not None}
+    new = 0
+    for t in txs:
+        src = t.source
+        if (
+            isinstance(src, types.TransactionPartnerUser)
+            and src.transaction_type == "invoice_payment"
+            and src.invoice_payload == PAYLOAD  # the old bot version used another payload: never matches
+            and t.id not in refunded
+            and t.amount > 0
+            and await db.credit_payment(pool, src.user.id, t.id, t.amount)
+        ):
+            new += 1
+            log.warning("reconciliation credited charge %s: user %s, %s Stars", t.id, src.user.id, t.amount)
+    return new
+
+
 async def main():
+    global _stopping
     import watcher
 
     logging.basicConfig(level=logging.INFO)
     bot = Bot(token=config.BOT_TOKEN)
     pool = await db.connect_db()
-    client = watcher.make_client()
+    client = watcher.make_client(request_retries=0)  # a purchase request must never be resent by Telethon
     task = None
     try:
+        lock_conn = await db.lock_instance(pool)  # held until process exit; before init_db
+        lock_conn.add_termination_listener(_lock_lost)
         await db.init_db(pool)
-        lock_conn = await db.lock_instance(pool)  # held until process exit
         for r in await db.recover_reserved(pool):
             await alert_owner(
                 bot,
                 f"После перезапуска покупка #{r['id']} (user {r['user_id']}, gift {r['gift_id']}, "
                 f"{r['price']} Stars) в статусе unknown. Проверьте и закройте: /resolve {r['id']} sent|failed",
             )
+        try:
+            n = await reconcile_payments(pool, bot)
+            if n:
+                await alert_owner(bot, f"Сверка платежей при старте: зачислено {n} потерянных платежей. См. логи.")
+        except Exception as e:
+            log.exception("payment reconciliation failed")
+            await alert_owner(bot, f"Сверка платежей при старте не удалась ({type(e).__name__}). Старт продолжается.")
         task = asyncio.create_task(_run_watcher(pool, bot, client))
         dp["pool"] = pool
         dp["watcher_task"] = task
-        await dp.start_polling(bot)  # handles SIGINT/SIGTERM
+        await dp.start_polling(bot, tasks_shutdown_timeout=10)  # handles SIGINT/SIGTERM
     finally:
+        _stopping = True
         if task is not None:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):

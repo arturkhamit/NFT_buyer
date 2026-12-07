@@ -1,4 +1,5 @@
 import asyncio
+from pathlib import Path
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
@@ -162,6 +163,7 @@ async def test_auction_notifies_everybody_once(env):
     replies.append(listing(mk(1, auction=True, limited=None)))
     await watcher.tick(None, bot, client)
     await watcher.tick(None, bot, client)
+    await asyncio.gather(*watcher._bg)  # notices go out in a background task
     assert sorted(c.args[0] for c in bot.send_message.await_args_list) == [1, 2, OWNER]
     assert bought == [] and f.states[1] == "done"
 
@@ -290,7 +292,48 @@ async def test_run_not_premium_only_warns_and_survives_errors(env, monkeypatch):
 
 
 def test_make_client_uses_no_flood_sleep(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(watcher, "SESSION", str(tmp_path / "owner"))
     c = watcher.make_client()
     assert c.flood_sleep_threshold == 0
     assert (tmp_path / "owner.session").stat().st_mode & 0o777 == 0o600
+
+
+async def test_auction_notice_does_not_block_the_tick(env):
+    f, bot, client, bought, replies, _ = env
+    f.states, f.auto = {99: "done"}, [1]
+    gate = asyncio.Event()
+
+    async def slow(*a, **k):
+        await gate.wait()
+
+    bot.send_message.side_effect = slow
+    replies.append(listing(mk(1, auction=True, limited=None)))
+    await asyncio.wait_for(watcher.tick(None, bot, client), 2)  # would hang if notices were awaited inline
+    assert len(watcher._bg) == 1  # strong reference kept
+    gate.set()
+    await asyncio.gather(*watcher._bg)
+    await asyncio.sleep(0)
+    assert not watcher._bg
+
+
+async def test_gift_list_request_has_a_timeout(env, monkeypatch):
+    f, bot, client, bought, replies, _ = env
+    monkeypatch.setattr(watcher, "GIFT_LIST_TIMEOUT", 0.05)
+
+    async def hang(req):
+        await asyncio.sleep(10)
+
+    client.side_effect = hang
+    with pytest.raises(asyncio.TimeoutError):
+        await watcher.tick(None, bot, client)
+
+
+def test_make_client_retries(tmp_path, monkeypatch):
+    monkeypatch.setattr(watcher, "SESSION", str(tmp_path / "owner"))
+    c = watcher.make_client(request_retries=0)
+    assert c._request_retries == 0 and c._connection_retries == -1
+    assert watcher.make_client()._request_retries == 1  # login keeps retries (DC migration)
+
+
+def test_session_path_does_not_depend_on_cwd():
+    assert watcher.SESSION == str(Path(watcher.__file__).parent / "owner")

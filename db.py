@@ -105,6 +105,8 @@ async def candidates(pool, gift_id: int, price: int, supply: int, route: str, ow
         WHERE u.auto_since IS NOT NULL
           AND u.max_price >= $2 AND u.max_supply >= $3
           AND COALESCE(p.n, 0) < u.copies
+          AND NOT EXISTS (SELECT 1 FROM purchases f WHERE f.user_id = u.user_id AND f.gift_id = $1
+                          AND f.status = 'failed')
           AND (($4::text = 'bot' AND u.stars >= $2) OR ($4::text = 'owner' AND u.user_id = $5))
         ORDER BY COALESCE(p.n, 0), u.auto_since, u.user_id
         """,
@@ -133,6 +135,11 @@ async def reserve(pool, user_id: int, gift_id: int, route: str, price: int, debi
                 user_id, gift_id, list(_COPY_STATUSES),
             )
             if have >= u["copies"]:
+                return None
+            if await conn.fetchval(  # refused this gift once: do not retry it every tick
+                "SELECT 1 FROM purchases WHERE user_id = $1 AND gift_id = $2 AND status = 'failed' LIMIT 1",
+                user_id, gift_id,
+            ):
                 return None
             if route == "owner":
                 limit = config.OWNER_STARS_BUDGET if budget is None else budget
@@ -213,6 +220,36 @@ async def end_refund(pool, charge_id: str, ok: bool) -> bool:
             return True
 
 
+async def payment_status(pool, charge_id: str):
+    return await pool.fetchval("SELECT status FROM payments WHERE charge_id = $1", charge_id)
+
+
+async def external_refund(pool, charge_id: str):
+    """Telegram refunded a payment outside /refund. Returns user_id, amount, shortfall; None if missing or done."""
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            p = await conn.fetchrow(
+                "SELECT user_id, amount, status FROM payments WHERE charge_id = $1 FOR UPDATE", charge_id
+            )
+            if p is None or p["status"] == "refunded":
+                return None
+            shortfall = 0
+            if p["status"] == "credited":  # 'refunding' was already debited by begin_refund
+                have = await conn.fetchval("SELECT stars FROM users WHERE user_id = $1 FOR UPDATE", p["user_id"])
+                debit = min(have or 0, p["amount"])
+                shortfall = p["amount"] - debit
+                await conn.execute(
+                    "UPDATE users SET stars = stars - $2, "
+                    "auto_since = CASE WHEN $3 > 0 THEN NULL ELSE auto_since END WHERE user_id = $1",
+                    p["user_id"], debit, shortfall,
+                )
+            await conn.execute("UPDATE payments SET status = 'refunded' WHERE charge_id = $1", charge_id)
+            return await conn.fetchrow(
+                "SELECT $1::bigint AS user_id, $2::int AS amount, $3::int AS shortfall",
+                p["user_id"], p["amount"], shortfall,
+            )
+
+
 async def gift_states(pool) -> dict[int, str]:
     return {r["gift_id"]: r["state"] for r in await pool.fetch("SELECT gift_id, state FROM seen_gifts")}
 
@@ -233,7 +270,8 @@ async def books(pool):
         SELECT (SELECT COALESCE(sum(stars), 0)::bigint FROM users) AS liabilities,
                (SELECT COALESCE(sum(price), 0)::bigint FROM purchases
                  WHERE route = 'owner' AND status = ANY($1::text[])) AS owner_spent,
-               (SELECT count(*) FROM purchases WHERE status = 'unknown') AS unknowns
+               (SELECT count(*) FROM purchases WHERE status = 'unknown') AS unknowns,
+               (SELECT count(*) FROM payments WHERE status = 'refunding') AS refunding
         """,
         list(_BUDGET_STATUSES),
     )

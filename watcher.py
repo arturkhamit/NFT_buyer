@@ -4,6 +4,7 @@ import logging
 import os
 import sys
 from datetime import UTC, datetime
+from pathlib import Path
 
 from telethon import TelegramClient, errors
 from telethon.tl import functions, types
@@ -16,16 +17,21 @@ import db
 log = logging.getLogger("watcher")
 
 POLL_SECONDS = 3
-SESSION = "owner"
+SESSION = str(Path(__file__).with_name("owner"))  # independent of the working directory
+GIFT_LIST_TIMEOUT = 30  # seconds; a hung poll must not freeze the loop
 
 # Last list from Telegram; reused on StarGiftsNotModified so open gifts keep being retried.
 _cache: dict = {"hash": 0, "gifts": []}
+_bg: set = set()  # strong references to background tasks (the loop keeps only weak ones)
 
 
-def make_client() -> TelegramClient:
+def make_client(request_retries: int = 1) -> TelegramClient:
+    # connection_retries=-1: reconnect forever (default gives up after ~35 s offline).
+    # The bot passes request_retries=0 so a purchase request is never resent by Telethon; login needs retries (DC migration).
     old = os.umask(0o077)  # session file is created by the constructor
     try:
-        client = TelegramClient(SESSION, config.API_ID, config.API_HASH, flood_sleep_threshold=0, request_retries=1)
+        client = TelegramClient(SESSION, config.API_ID, config.API_HASH, flood_sleep_threshold=0,
+                              request_retries=request_retries, connection_retries=-1)
     finally:
         os.umask(old)
     _chmod_session()
@@ -45,12 +51,22 @@ def _scarcity(g):
 
 
 async def _fetch(client) -> list:
-    res = await client(functions.payments.GetStarGiftsRequest(hash=_cache["hash"]))
+    res = await asyncio.wait_for(
+        client(functions.payments.GetStarGiftsRequest(hash=_cache["hash"])), GIFT_LIST_TIMEOUT
+    )
     if isinstance(res, payments.StarGifts):
         _cache["hash"], _cache["gifts"] = res.hash, list(res.gifts)
     elif not _cache["gifts"]:  # NotModified without a cache (should not happen): ask for the full list again
         _cache["hash"] = 0
     return _cache["gifts"]
+
+
+async def _notify_all(bot, user_ids, text) -> None:
+    try:
+        for user_id in user_ids:
+            await buyer.notify(bot, user_id, text)
+    except Exception:
+        log.exception("auction notification task failed")
 
 
 async def _handle(pool, bot, client, g, state) -> None:
@@ -60,9 +76,11 @@ async def _handle(pool, bot, client, g, state) -> None:
         return
     if g.auction:
         await db.set_gifts(pool, [gid], "done")  # first: a crash after this must not notify twice
-        for user_id in await db.auto_users(pool):
-            await buyer.notify(bot, user_id, f"Аукцион: подарок {g.title or gid}. Автопокупка его не покупает, "
-                                             f"участвуйте вручную.")
+        task = asyncio.create_task(_notify_all(
+            bot, await db.auto_users(pool),
+            f"Аукцион: подарок {g.title or gid}. Автопокупка его не покупает, участвуйте вручную."))
+        _bg.add(task)
+        task.add_done_callback(_bg.discard)
         return
     if g.locked_until_date is not None and g.locked_until_date > datetime.now(UTC):
         if state is None:

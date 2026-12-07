@@ -250,3 +250,70 @@ async def test_schema_legacy_negative_stars_fails_loudly(pool):
         await db.init_db(pool)
     assert await pool.fetchval("SELECT stars FROM users WHERE user_id = 2") == -5  # untouched
     assert await pool.fetchval("SELECT stars FROM users WHERE user_id = 1") == 50
+
+
+async def purchase_row(pool, uid, gid, status):
+    await pool.execute(
+        "INSERT INTO purchases (user_id, gift_id, route, price, debit, status) VALUES ($1,$2,'bot',10,0,$3)",
+        uid, gid, status)
+
+
+async def test_failed_user_is_excluded_for_that_gift_only(pool):
+    await user(pool, 1, stars=100, auto=(100, 1000, 50))
+    await user(pool, 2, stars=100, auto=(100, 1000, 50))
+    await purchase_row(pool, 1, 7, "failed")
+    assert await db.candidates(pool, 7, 10, 10, "bot", 1000) == [2]
+    assert await db.reserve(pool, 1, 7, "bot", 10, 10) is None
+    assert await db.get_stars(pool, 1) == 100
+    assert await db.candidates(pool, 8, 10, 10, "bot", 1000) == [1, 2]
+    assert await db.reserve(pool, 1, 8, "bot", 10, 10) is not None
+
+
+async def pay(pool, uid, stars, charge="c1", amount=50):
+    await user(pool, uid, stars=0)
+    await db.credit_payment(pool, uid, charge, amount)
+    if stars != amount:
+        await pool.execute("UPDATE users SET stars = $2 WHERE user_id = $1", uid, stars)
+
+
+async def test_external_refund_full_and_idempotent(pool):
+    await pay(pool, 1, 80)
+    r = await db.external_refund(pool, "c1")
+    assert (r["user_id"], r["amount"], r["shortfall"]) == (1, 50, 0)
+    assert await db.get_stars(pool, 1) == 30
+    assert await db.external_refund(pool, "c1") is None
+    assert await db.get_stars(pool, 1) == 30
+    assert await db.external_refund(pool, "missing") is None
+    assert await db.payment_status(pool, "missing") is None
+
+
+async def test_external_refund_shortfall_debits_remainder_and_stops_auto(pool):
+    await pay(pool, 1, 20)
+    r = await db.external_refund(pool, "c1")
+    assert r["shortfall"] == 30 and await db.get_stars(pool, 1) == 0
+    assert await db.auto_users(pool) == []
+
+
+async def test_external_refund_during_own_refund_does_not_debit_twice(pool):
+    await pay(pool, 1, 80)
+    assert await db.begin_refund(pool, "c1") is not None
+    assert await db.get_stars(pool, 1) == 30
+    r = await db.external_refund(pool, "c1")
+    assert r["shortfall"] == 0 and await db.get_stars(pool, 1) == 30
+    assert await db.end_refund(pool, "c1", True) is False  # already refunded: nothing to do
+    assert await db.get_stars(pool, 1) == 30
+
+
+async def test_books_counts_refunding(pool):
+    await pay(pool, 1, 50)
+    await db.begin_refund(pool, "c1")
+    assert (await db.books(pool))["refunding"] == 1
+
+
+async def test_schema_legacy_extra_not_null_column_fails_loudly(pool):
+    await reset_legacy(pool, [(1, 5)])
+    await pool.execute("ALTER TABLE users ADD COLUMN name TEXT NOT NULL DEFAULT 'x'")
+    await db.init_db(pool)  # a default is fine
+    await pool.execute("ALTER TABLE users ADD COLUMN must TEXT NOT NULL DEFAULT 'x'; ALTER TABLE users ALTER COLUMN must DROP DEFAULT")
+    with pytest.raises(Exception, match="NOT NULL"):
+        await db.init_db(pool)

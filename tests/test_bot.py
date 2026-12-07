@@ -12,7 +12,7 @@ from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.fsm.storage.base import StorageKey
 from aiogram.methods import AnswerPreCheckoutQuery, TelegramMethod
-from aiogram.types import Chat, Message, SuccessfulPayment, Update, User
+from aiogram.types import Chat, Message, RefundedPayment, SuccessfulPayment, Update, User
 
 import bot as botmod
 import config
@@ -52,7 +52,7 @@ def payment(charge="ch1", amount=50, payload="topup", currency="XTR"):
 @pytest.fixture
 def d(monkeypatch):
     """Mock every db function the bot uses."""
-    names = ["credit_payment", "add_user", "get_stars", "set_auto", "stop_auto", "books", "begin_refund",
+    names = ["external_refund", "payment_status", "credit_payment", "add_user", "get_stars", "set_auto", "stop_auto", "books", "begin_refund",
              "end_refund", "settle"]
     for n in names:
         monkeypatch.setattr(db, n, AsyncMock(), raising=False)
@@ -88,6 +88,7 @@ async def test_good_amount_sends_invoice(bot, text, amount):
     state = AsyncMock()
     await botmod.topup_amount(msg(text), bot, state)
     kw = bot.send_invoice.await_args.kwargs
+    assert kw["start_parameter"] == "topup"
     assert kw["currency"] == "XTR" and kw["payload"] == "topup" and kw["prices"][0].amount == amount
     state.clear.assert_awaited_once()
 
@@ -150,6 +151,13 @@ async def test_pre_checkout_rejects(bot, kw):
 
 # ---------- /auto ----------
 
+async def test_auto_copies_capped(d):
+    m = msg("/auto")
+    await botmod.cmd_auto(m, cmd("500 10000 101"), POOL)
+    d.set_auto.assert_not_awaited()
+    assert "100" in said(m)
+
+
 @pytest.mark.parametrize("args", [None, "", "1 2", "1 2 3 4", "a b c", "0 1 1", "1 -1 1", "1 2 2147483648", "1.5 2 3"])
 async def test_auto_bad_args(d, args):
     m = msg("/auto")
@@ -160,8 +168,8 @@ async def test_auto_bad_args(d, args):
 
 async def test_auto_good_user(d):
     m = msg("/auto")
-    await botmod.cmd_auto(m, cmd("500 10000 2147483647"), POOL)
-    d.set_auto.assert_awaited_once_with(POOL, USER, 500, 10000, 2147483647)
+    await botmod.cmd_auto(m, cmd("500 10000 100"), POOL)
+    d.set_auto.assert_awaited_once_with(POOL, USER, 500, 10000, 100)
     assert "автоматически" in said(m) and "OWNER_STARS_BUDGET" not in said(m)
 
 
@@ -203,8 +211,8 @@ async def test_owner_check_uses_user_id_not_chat_id(d, bot):
 
 # ---------- /status ----------
 
-def books(liab=100, spent=5, unk=1):
-    return {"liabilities": liab, "owner_spent": spent, "unknowns": unk}
+def books(liab=100, spent=5, unk=1, refunding=0):
+    return {"liabilities": liab, "owner_spent": spent, "unknowns": unk, "refunding": refunding}
 
 
 async def test_status_warns_when_balance_below_liabilities(d, bot):
@@ -216,6 +224,7 @@ async def test_status_warns_when_balance_below_liabilities(d, bot):
     await botmod.cmd_status(m, bot, POOL, task)
     t = said(m)
     assert "DRY_RUN" in t and "работает" in t and "40" in t and "ВНИМАНИЕ" in t
+    assert "refunding: 0" in t
 
 
 async def test_status_ok_and_watcher_dead_and_balance_error(d, bot):
@@ -383,3 +392,165 @@ async def test_pre_checkout_through_dispatcher(fbot, dp_pool):
 async def test_alert_owner_swallows_errors(bot):
     bot.send_message.side_effect = RuntimeError("Forbidden: bot can't initiate conversation")
     await botmod.alert_owner(bot, "x")  # must not raise
+
+
+# ---------- payment service messages ----------
+
+async def test_reply_failure_never_breaks_payment_handler(d, bot):
+    d.credit_payment.return_value = True
+    m = msg(payment=payment("chR"))
+    m.answer.side_effect = RuntimeError("chat not found")
+    await botmod.process_successful_payment(m, bot, POOL)  # must not raise
+
+
+def group_update(uid, chat_type, **kw):
+    m = Message(message_id=1, date=datetime.now(), chat=Chat(id=-5, type=chat_type),
+                from_user=User(id=uid, is_bot=False, first_name="t"), **kw)
+    return Update(update_id=1, message=m)
+
+
+async def test_payment_in_group_chat_is_processed_but_commands_are_not(d, fbot, dp_pool):
+    d.credit_payment.return_value = True
+    await botmod.dp.feed_update(fbot, group_update(7010, "supergroup", successful_payment=payment("chG", 5)))
+    d.credit_payment.assert_awaited_once_with(POOL, 7010, "chG", 5)
+    await botmod.dp.feed_update(fbot, group_update(7010, "supergroup", text="/balance"))
+    d.get_stars.assert_not_awaited()
+
+
+def refunded(charge="chR", amount=50):
+    return RefundedPayment(currency="XTR", total_amount=amount, invoice_payload="topup",
+                           telegram_payment_charge_id=charge)
+
+
+def rec(user_id=USER, amount=50, shortfall=0):
+    return {"user_id": user_id, "amount": amount, "shortfall": shortfall}
+
+
+async def test_refunded_payment_through_dispatcher_even_in_group(d, fbot, dp_pool):
+    d.external_refund.return_value = rec()
+    await botmod.dp.feed_update(fbot, group_update(7011, "group", refunded_payment=refunded("chZ")))
+    d.external_refund.assert_awaited_once_with(POOL, "chZ")
+
+
+async def test_refunded_payment_clean_is_quiet(d, bot):
+    d.external_refund.return_value = rec()
+    m = msg(); m.refunded_payment = refunded()
+    await botmod.process_refunded_payment(m, bot, POOL)
+    bot.send_message.assert_not_awaited()
+
+
+async def test_refunded_payment_already_processed_is_quiet(d, bot):
+    d.external_refund.return_value = None
+    d.payment_status.return_value = "refunded"
+    m = msg(); m.refunded_payment = refunded()
+    await botmod.process_refunded_payment(m, bot, POOL)
+    bot.send_message.assert_not_awaited()
+
+
+async def test_refunded_payment_shortfall_alerts_owner(d, bot):
+    d.external_refund.return_value = rec(shortfall=20)
+    m = msg(); m.refunded_payment = refunded("chS")
+    await botmod.process_refunded_payment(m, bot, POOL)
+    chat, text = bot.send_message.await_args.args
+    assert chat == OWNER and "chS" in text and "20" in text
+
+
+async def test_refunded_payment_unknown_charge_alerts_owner(d, bot):
+    d.external_refund.return_value = None
+    d.payment_status.return_value = None
+    m = msg(); m.refunded_payment = refunded("chNone")
+    await botmod.process_refunded_payment(m, bot, POOL)
+    assert "chNone" in bot.send_message.await_args.args[1]
+
+
+async def test_refunded_payment_db_error_alerts_and_does_not_raise(d, bot):
+    d.external_refund.side_effect = RuntimeError("db down")
+    m = msg(); m.refunded_payment = refunded("chE")
+    await botmod.process_refunded_payment(m, bot, POOL)
+    assert "chE" in bot.send_message.await_args.args[1]
+
+
+# ---------- startup: reconciliation, lock ----------
+
+def stx(id, amount=50, payload="topup", ttype="invoice_payment", uid=9, outgoing=False):
+    from aiogram.types import StarTransaction, TransactionPartnerUser
+    partner = TransactionPartnerUser(transaction_type=ttype, user=User(id=uid, is_bot=False, first_name="t"),
+                                     invoice_payload=payload)
+    return StarTransaction(id=id, amount=amount, date=datetime.now(),
+                           **({"receiver": partner} if outgoing else {"source": partner}))
+
+
+def txs_bot(*txs):
+    from aiogram.types import StarTransactions
+    b = MagicMock(spec=Bot)
+
+    async def get(offset=0, limit=100):
+        return StarTransactions(transactions=list(txs)[offset:offset + limit])
+
+    b.get_star_transactions = AsyncMock(side_effect=get)
+    return b
+
+
+async def test_reconcile_credits_only_matching_unrefunded_topups(d):
+    d.credit_payment.return_value = True
+    b = txs_bot(
+        stx("good", 50, uid=11),
+        stx("old", payload="Top-up balance"),
+        stx("gift", ttype="gift_purchase"),
+        stx("ref", 30), stx("ref", 30, outgoing=True),  # refunded outside: skip
+        stx("out_only", outgoing=True),
+    )
+    assert await botmod.reconcile_payments(POOL, b) == 1
+    d.credit_payment.assert_awaited_once_with(POOL, 11, "good", 50)
+
+
+async def test_reconcile_counts_only_new_and_pages(d):
+    d.credit_payment.side_effect = [False, True] * 60
+    b = txs_bot(*[stx(f"c{i}") for i in range(120)])
+    assert await botmod.reconcile_payments(POOL, b) == 60
+    assert d.credit_payment.await_count == 120  # second page was read
+
+
+def test_lock_lost_exits_unless_stopping(monkeypatch):
+    calls = []
+    monkeypatch.setattr(botmod.os, "_exit", calls.append)
+    monkeypatch.setattr(botmod, "_stopping", False)
+    botmod._lock_lost(None)
+    assert calls == [1]
+    monkeypatch.setattr(botmod, "_stopping", True)
+    botmod._lock_lost(None)
+    assert calls == [1]
+
+
+async def test_main_locks_before_schema_reconciles_before_polling(d, monkeypatch):
+    import watcher
+    order = []
+    lock_conn = MagicMock()
+    lock_conn.add_termination_listener.side_effect = lambda cb: order.append(("listener", cb))
+
+    async def rec(name, ret=None):
+        order.append(name)
+        return ret
+
+    monkeypatch.setattr(db, "connect_db", AsyncMock(return_value=MagicMock(close=AsyncMock())))
+    monkeypatch.setattr(db, "lock_instance", lambda pool: rec("lock", lock_conn))
+    monkeypatch.setattr(db, "init_db", lambda pool: rec("init"))
+    monkeypatch.setattr(db, "recover_reserved", lambda pool: rec("recover", []))
+    monkeypatch.setattr(botmod, "reconcile_payments", lambda pool, bot: rec("reconcile", 0))
+    made = {}
+    client = MagicMock(disconnect=AsyncMock())
+    monkeypatch.setattr(watcher, "make_client", lambda **kw: made.update(kw) or client)
+    monkeypatch.setattr(botmod, "_run_watcher", lambda *a: rec("watcher"))
+
+    async def polling(bot, **kw):
+        order.append(("poll", kw))
+
+    monkeypatch.setattr(botmod.dp, "start_polling", polling)
+    monkeypatch.setattr(botmod, "Bot", lambda token: MagicMock(session=MagicMock(close=AsyncMock())))
+    monkeypatch.setattr(botmod, "_stopping", False)
+    await botmod.main()
+    names = [o if isinstance(o, str) else o[0] for o in order]
+    assert names.index("lock") < names.index("listener") < names.index("init") < names.index("reconcile") < names.index("poll")
+    assert ("poll", {"tasks_shutdown_timeout": 10}) in order
+    assert made == {"request_retries": 0}
+    assert botmod._stopping is True

@@ -26,13 +26,9 @@ log = logging.getLogger("buyer")
 MAX_ROUNDS = 1000  # hard stop for the rounds loop, whatever candidates()/reserve() return
 BALANCE_PAUSE = 300  # seconds a route rests after BALANCE_TOO_LOW
 ALERT_EVERY = 3600  # seconds between repeated BALANCE_TOO_LOW alerts
+UNKNOWN_PAUSE = 300  # seconds a route rests after an unknown outcome (Telegram outage must not repeat per tick)
+NOTIFY_TIMEOUT = 5  # seconds for a message to the owner/users: a slow Telegram must not stall buying
 
-# Definite refusals for the owner route (an RPC error after SendStarsForm that is not listed is 'unknown').
-OWNER_REFUSALS = frozenset({
-    "STARGIFT_USAGE_LIMITED", "STARGIFT_USER_USAGE_LIMITED", "STARGIFT_NOT_FOUND", "GIFT_STARS_INVALID",
-    "USER_DISALLOWED_STARGIFTS", "FORM_EXPIRED", "STARS_FORM_AMOUNT_MISMATCH", "PEER_ID_INVALID",
-    "API_GIFT_RESTRICTED_UPDATE_APP",
-})
 # A refusal with one of these means no copy is left for anybody: stop the gift.
 SOLD_OUT_MARKS = ("STARGIFT_USAGE_LIMITED", "SOLD_OUT", "STARGIFT_NOT_FOUND")
 
@@ -84,14 +80,14 @@ async def alert(bot, text: str, key=None, every: float = 0) -> None:
     if key is not None:
         _last_alert[key] = now
     try:
-        await bot.send_message(config.OWNER_ID, text)
+        await bot.send_message(config.OWNER_ID, text, request_timeout=NOTIFY_TIMEOUT)
     except Exception:
         log.exception("owner alert failed")
 
 
 async def notify(bot, user_id: int, text: str) -> None:
     try:
-        await bot.send_message(user_id, text)
+        await bot.send_message(user_id, text, request_timeout=NOTIFY_TIMEOUT)
     except Exception:
         log.warning("notification to %s failed", user_id, exc_info=True)
 
@@ -105,6 +101,8 @@ async def send_bot(bot, user_id: int, gift) -> str:
         return Outcome("released", "FLOOD")
     except (TelegramBadRequest, TelegramForbiddenError, TelegramNotFound, TelegramUnauthorizedError) as e:
         text = str(e.message).upper()
+        if "FORM_SUBMIT_DUPLICATE" in text:  # an earlier attempt may have been charged
+            return Outcome("unknown", text)
         if "BALANCE_TOO_LOW" in text:
             pause("bot", BALANCE_PAUSE)
             return Outcome("released", "BALANCE_TOO_LOW")
@@ -128,19 +126,17 @@ async def send_owner(client, gift) -> str:
             return Outcome("failed", f"form mismatch {inv.currency} {total} != {gift.stars}")
         sending = True
         result = await client(functions.payments.SendStarsFormRequest(form_id=form.form_id, invoice=invoice))
-    except errors.FloodError as e:  # FloodWait / FloodPremiumWait / other 420
-        pause("owner", getattr(e, "seconds", 60) + 1)
-        return Outcome("released", "FLOOD")
-    except errors.RPCError as e:
-        code = _rpc_code(e)
+    except Exception as e:  # noqa: BLE001
+        code = _rpc_code(e) if isinstance(e, errors.RPCError) else type(e).__name__
+        if sending:  # Telethon may itself resend SendStarsForm: no error here proves nothing was charged
+            return Outcome("unknown", code)
+        if isinstance(e, errors.FloodError):  # FloodWait / FloodPremiumWait / other 420
+            pause("owner", getattr(e, "seconds", 60) + 1)
+            return Outcome("released", "FLOOD")
         if "BALANCE_TOO_LOW" in code:
             pause("owner", BALANCE_PAUSE)
             return Outcome("released", "BALANCE_TOO_LOW")
-        if not sending or code in OWNER_REFUSALS:
-            return Outcome("failed", code)
-        return Outcome("unknown", code)  # includes FORM_SUBMIT_DUPLICATE
-    except Exception as e:  # noqa: BLE001  unexpected after the form means unknown
-        return Outcome("unknown" if sending else "failed", type(e).__name__)
+        return Outcome("failed", code)
     if isinstance(result, payments.PaymentResult):
         return Outcome("sent")
     return Outcome("unknown", type(result).__name__)  # PaymentVerificationNeeded and anything else
@@ -209,6 +205,7 @@ async def buy_gift(pool, bot, client, gift) -> None:
                 return  # route is paused; retry on a later tick
             else:  # unknown
                 _stopped.add(route)
+                pause(route, UNKNOWN_PAUSE)
                 await alert(bot, f"ВНИМАНИЕ: покупка #{pid} (подарок {gift.id}, пользователь {user_id}, "
                                  f"{route}) в состоянии unknown ({detail}). Проверьте и закройте через "
                                  f"/resolve {pid} sent|failed.")
