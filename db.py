@@ -58,6 +58,15 @@ async def get_stars(pool, user_id: int) -> int:
     return await pool.fetchval("SELECT stars FROM users WHERE user_id = $1", user_id) or 0
 
 
+async def _credit(conn, user_id: int, amount: int) -> None:
+    """Add Stars to the balance, repaying any debt first."""
+    await conn.execute(
+        "UPDATE users SET stars = stars + GREATEST($2::int - debt, 0), debt = GREATEST(debt - $2::int, 0) "
+        "WHERE user_id = $1",
+        user_id, amount,
+    )
+
+
 async def credit_payment(pool, user_id: int, charge_id: str, amount: int) -> bool:
     async with pool.acquire() as conn:
         async with conn.transaction():
@@ -69,10 +78,9 @@ async def credit_payment(pool, user_id: int, charge_id: str, amount: int) -> boo
             if not inserted:
                 return False
             await conn.execute(
-                "INSERT INTO users (user_id, stars) VALUES ($1, $2) "
-                "ON CONFLICT (user_id) DO UPDATE SET stars = users.stars + EXCLUDED.stars",
-                user_id, amount,
+                "INSERT INTO users (user_id, stars) VALUES ($1, 0) ON CONFLICT (user_id) DO NOTHING", user_id
             )
+            await _credit(conn, user_id, amount)
             return True
 
 
@@ -172,9 +180,7 @@ async def settle(pool, purchase_id: int, status: str, expected: str = "reserved"
             if row is None:
                 return False
             if status in ("failed", "released") and row["debit"]:
-                await conn.execute(
-                    "UPDATE users SET stars = stars + $2 WHERE user_id = $1", row["user_id"], row["debit"]
-                )
+                await _credit(conn, row["user_id"], row["debit"])
             return True
 
 
@@ -214,9 +220,7 @@ async def end_refund(pool, charge_id: str, ok: bool) -> bool:
             if row is None:
                 return False
             if not ok:
-                await conn.execute(
-                    "UPDATE users SET stars = stars + $2 WHERE user_id = $1", row["user_id"], row["amount"]
-                )
+                await _credit(conn, row["user_id"], row["amount"])
             return True
 
 
@@ -239,7 +243,7 @@ async def external_refund(pool, charge_id: str):
                 debit = min(have or 0, p["amount"])
                 shortfall = p["amount"] - debit
                 await conn.execute(
-                    "UPDATE users SET stars = stars - $2, "
+                    "UPDATE users SET stars = stars - $2, debt = debt + $3, "
                     "auto_since = CASE WHEN $3 > 0 THEN NULL ELSE auto_since END WHERE user_id = $1",
                     p["user_id"], debit, shortfall,
                 )

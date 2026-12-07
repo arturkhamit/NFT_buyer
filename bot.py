@@ -115,10 +115,14 @@ async def process_refunded_payment(message: types.Message, bot: Bot, pool):
         await alert_owner(bot, f"ВОЗВРАТ НЕ УЧТЁН: charge_id {charge_id}. Telegram вернул платёж, баланс не "
                                "списан. Разберитесь вручную.")
         return
+    await _alert_shortfall(bot, charge_id, rec)
+
+
+async def _alert_shortfall(bot: Bot, charge_id: str, rec) -> None:
     if rec["shortfall"]:
         await alert_owner(bot, f"Telegram вернул платёж {charge_id} (user {rec['user_id']}, {rec['amount']} Stars), "
                                f"но на балансе не хватило {rec['shortfall']} Stars: списано только остаток, "
-                               "автопокупка выключена.")
+                               "автопокупка выключена, остальное спишется из следующих зачислений.")
 
 
 @dp.pre_checkout_query()
@@ -339,6 +343,10 @@ async def reconcile_payments(pool, bot: Bot) -> int:
         ):
             new += 1
             log.warning("reconciliation credited charge %s: user %s, %s Stars", t.id, src.user.id, t.amount)
+    for charge_id in refunded:  # refunds made while the bot was down; no-op for anything not a booked payment
+        rec = await db.external_refund(pool, charge_id)
+        if rec is not None:
+            await _alert_shortfall(bot, charge_id, rec)
     return new
 
 

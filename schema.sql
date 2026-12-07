@@ -41,6 +41,8 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS auto_since TIMESTAMPTZ;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS max_price  INTEGER;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS max_supply INTEGER;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS copies     INTEGER;
+-- Stars Telegram refunded after they were spent; later credits repay it first.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS debt       INTEGER NOT NULL DEFAULT 0 CHECK (debt >= 0);
 
 DO $$
 BEGIN
