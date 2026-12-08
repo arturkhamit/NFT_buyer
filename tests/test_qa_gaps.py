@@ -19,8 +19,8 @@ async def test_unknown_owner_purchase_still_occupies_budget(pool):
     assert await db.reserve(pool, OWNER, 2, "owner", 600, 0, budget=1000) is not None
 
 
-@pytest.mark.parametrize("value, expected", [(None, True), ("", True), ("1", True), ("false", True), ("0", False)])
-def test_dry_run_default_is_on(monkeypatch, value, expected):
+@pytest.mark.parametrize("value, expected", [(None, False), ("", True), ("1", True), ("false", True), ("0", False)])
+def test_dry_run_is_off_unless_set(monkeypatch, value, expected):
     monkeypatch.setattr(dotenv, "load_dotenv", lambda *a, **k: False)  # never read the real .env
     if value is None:
         monkeypatch.delenv("DRY_RUN", raising=False)

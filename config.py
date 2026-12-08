@@ -19,7 +19,7 @@ API_ID = int(_required("API_ID"))
 API_HASH = _required("API_HASH")
 OWNER_ID = int(_required("OWNER_ID"))
 
-# Anything except an explicit 0 keeps real purchases off.
-DRY_RUN = os.getenv("DRY_RUN", "1") != "0"
+# Purchases are real unless DRY_RUN is set to anything but 0 (emergency switch).
+DRY_RUN = os.getenv("DRY_RUN", "0") != "0"
 # Lifetime cap on the owner's personal Stars; 0 disables premium purchases.
 OWNER_STARS_BUDGET = int(os.getenv("OWNER_STARS_BUDGET") or "0")
