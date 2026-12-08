@@ -6,6 +6,7 @@ turns it into 'unknown').
 """
 import logging
 import time
+from html import escape
 
 from aiogram.exceptions import (
     TelegramBadRequest,
@@ -143,7 +144,18 @@ async def send_owner(client, gift) -> str:
 
 
 def _label(gift) -> str:
-    return getattr(gift, "title", None) or f"#{gift.id}"
+    return f"<b>{escape(getattr(gift, 'title', None) or f'#{gift.id}')}</b>"
+
+
+def unknown_text(pid: int, gift_id: int, user_id: int, reason: str) -> str:
+    return (
+        f"🚨 <b>ВНИМАНИЕ: неясная покупка #{pid}</b>\n\n"
+        f"Подарок: <code>{gift_id}</code>\nПользователь: <code>{user_id}</code>\n"
+        f"Причина: {escape(reason)}\n\n"
+        "Проверьте, пришёл ли подарок, и закройте покупку. Нажмите, чтобы скопировать:\n"
+        f"✅ пришёл: <code>/resolve {pid} sent</code>\n"
+        f"↩️ не пришёл: <code>/resolve {pid} failed</code>"
+    )
 
 
 async def buy_gift(pool, bot, client, gift) -> None:
@@ -183,32 +195,31 @@ async def buy_gift(pool, bot, client, gift) -> None:
                 settled = False
             if not settled:
                 _stopped.add(route)
-                await alert(bot, f"ВНИМАНИЕ: покупка #{pid} (подарок {gift.id}, пользователь {user_id}): исход "
-                                 f"'{outcome}', но записать его не удалось. Строка остаётся reserved, баланс "
-                                 f"не возвращён. Проверьте вручную.")
+                await alert(bot, f"🚨 <b>ВНИМАНИЕ: покупка #{pid} не записана</b>\n\n"
+                                 f"Подарок: <code>{gift.id}</code>\nПользователь: <code>{user_id}</code>\n"
+                                 f"Исход: <b>{outcome}</b>\n\nБаланс не возвращён. Проверьте вручную.")
                 return
             detail = getattr(outcome, "detail", "")
             log.info("purchase %s gift=%s user=%s route=%s -> %s %s", pid, gift.id, user_id, route, outcome, detail)
             if outcome == "sent":
                 left = left - 1 if left is not None else None
                 user_left = user_left - 1 if user_left is not None else None
-                await notify(bot, user_id, f"Куплен подарок {_label(gift)} за {price} ⭐.")
+                await notify(bot, user_id, f"🎉 <b>Подарок куплен!</b>\n\n🎁 {_label(gift)}\n💰 Цена: <b>{price} ⭐</b>")
             elif outcome == "failed":
                 if owner_route or any(m in detail for m in SOLD_OUT_MARKS):
                     return  # nothing more to try for this gift
-                await notify(bot, user_id, f"Не удалось купить подарок {_label(gift)}, звёзды возвращены.")
+                await notify(bot, user_id, f"😔 <b>Не удалось купить подарок</b>\n\n🎁 {_label(gift)}\n"
+                                           "↩️ Звёзды вернулись на баланс.")
             elif outcome == "released":
                 if detail == "BALANCE_TOO_LOW":
-                    await alert(bot, f"Не хватает звёзд на {'личном счёте' if owner_route else 'балансе бота'} "
-                                     f"для подарка {_label(gift)}. Пополните; повтор позже.",
+                    await alert(bot, f"⚠️ <b>Не хватает звёзд</b>\n\n🎁 {_label(gift)}\nПополните "
+                                     f"{'личный счёт' if owner_route else 'баланс бота'}: позже попробую снова.",
                                 key=("balance", route), every=ALERT_EVERY)
                 return  # route is paused; retry on a later tick
             else:  # unknown
                 _stopped.add(route)
                 pause(route, UNKNOWN_PAUSE)
-                await alert(bot, f"ВНИМАНИЕ: покупка #{pid} (подарок {gift.id}, пользователь {user_id}, "
-                                 f"{route}) в состоянии unknown ({detail}). Проверьте и закройте через "
-                                 f"/resolve {pid} sent|failed.")
+                await alert(bot, unknown_text(pid, gift.id, user_id, f"{route}: {detail}"))
                 return
         if not reserved_any:
             return

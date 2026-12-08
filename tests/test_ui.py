@@ -9,6 +9,8 @@ from aiogram.types import CallbackQuery, Chat, Message, Update, User
 import bot as app
 import config
 import db
+import buyer
+from html_check import assert_html
 
 
 class FakeBot(Bot):
@@ -32,6 +34,9 @@ class Chatter:
     async def _feed(self, **kw):
         self.bot.calls.clear()
         await app.dp.feed_update(self.bot, Update(update_id=1, **kw))
+        for c in self.bot.calls:
+            if type(c).__name__ in ("SendMessage", "EditMessageText"):
+                assert_html(c.text)
         return self.bot.calls
 
     async def say(self, text):
@@ -62,7 +67,7 @@ async def test_wizard_by_buttons_enables_only_after_confirmation(chat, pool):
     await chat.press("pick:price:500")
     await chat.press(f"pick:supply:{app.INT32_MAX}")
     calls = await chat.press("pick:copies:2")
-    assert "1000 ⭐" in calls[-1].text and "любой" in calls[-1].text
+    assert "1\u00a0000 ⭐" in calls[-1].text and "любой" in calls[-1].text
     assert await db.get_auto(pool, chat.uid) is None
     await chat.press("auto:on")
     assert tuple(await db.get_auto(pool, chat.uid)) == (500, app.INT32_MAX, 2)
@@ -124,3 +129,15 @@ async def test_command_hints_hide_owner_commands_and_never_raise():
     assert owner - public == {"status", "refund", "resolve"}
     b.set_my_commands.side_effect = RuntimeError
     await app.setup_commands(b)
+
+
+def test_gift_title_and_error_text_are_escaped():
+    from types import SimpleNamespace
+    assert_html(buyer._label(SimpleNamespace(id=1, title="<b>Cat & Co")))
+    assert_html(buyer.unknown_text(1, 2, 3, "bot: <html>502 & more"))
+
+
+@pytest.mark.parametrize("bad", ["a < b", "a & b", "<b>x", "</b>", "<b><i>x</b></i>", "<h1>x</h1>"])
+def test_html_check_catches_broken_markup(bad):
+    with pytest.raises(AssertionError):
+        assert_html(bad)

@@ -34,7 +34,11 @@ def run_main(pool, monkeypatch):
 
     async def run(client, during, bot=None):
         bot = bot or fake_bot()
-        monkeypatch.setattr(botmod, "Bot", lambda token: bot)
+        def make_bot(token, default):
+            assert default.parse_mode == "HTML"  # otherwise people would see raw tags
+            return bot
+
+        monkeypatch.setattr(botmod, "Bot", make_bot)
         monkeypatch.setattr(watcher, "make_client", lambda **kw: client)
 
         async def polling(b, **kw):

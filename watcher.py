@@ -78,7 +78,7 @@ async def _handle(pool, bot, client, g, state) -> None:
         await db.set_gifts(pool, [gid], "done")  # first: a crash after this must not notify twice
         task = asyncio.create_task(_notify_all(
             bot, await db.auto_users(pool),
-            f"Аукцион: подарок {g.title or gid}. Автопокупка его не покупает, участвуйте вручную."))
+            f"🔨 <b>Аукцион!</b>\n\n🎁 {buyer._label(g)}\n\n<i>Ставки я не делаю: участвуйте вручную.</i>"))
         _bg.add(task)
         task.add_done_callback(_bg.discard)
         return
@@ -88,10 +88,10 @@ async def _handle(pool, bot, client, g, state) -> None:
         return
     if config.DRY_RUN:
         await db.set_gifts(pool, [gid], "done")
-        route = "owner (Premium)" if g.require_premium else "bot"
-        note = ", но бюджет 0: не купил бы" if g.require_premium and config.OWNER_STARS_BUDGET <= 0 else ""
-        await buyer.alert(bot, f"DRY_RUN: купил бы подарок {g.title or gid} (id {gid}) за {g.stars} ⭐, "
-                               f"маршрут {route}{note}.")
+        route = "👑 личные звёзды (Premium)" if g.require_premium else "🤖 балансы в боте"
+        note = "\n\n⚠️ Но бюджет 0: не купил бы." if g.require_premium and config.OWNER_STARS_BUDGET <= 0 else ""
+        await buyer.alert(bot, f"🧪 <b>DRY_RUN: новый подарок</b>\n\n🎁 {buyer._label(g)} (<code>{gid}</code>)\n"
+                               f"💰 Цена: <b>{g.stars} ⭐</b>\n💳 Оплата: {route}{note}")
         return
     if state is None:
         await db.set_gifts(pool, [gid], "open")
@@ -123,14 +123,16 @@ async def run(pool, bot, client) -> None:
     try:
         _chmod_session()
         if not await client.is_user_authorized():
-            await buyer.alert(bot, "Watcher: сессия Telethon не авторизована. Выполните `python watcher.py login`.")
+            await buyer.alert(bot, "🔴 <b>Watcher остановлен</b>\n\nСессия не авторизована. Выполните:\n"
+                                   "<code>.venv/bin/python watcher.py login</code>")
             return
         me = await client.get_me()
         if me.id != config.OWNER_ID:
-            await buyer.alert(bot, f"Watcher: вход выполнен под id {me.id}, а OWNER_ID={config.OWNER_ID}. Остановлен.")
+            await buyer.alert(bot, f"🔴 <b>Watcher остановлен</b>\n\nВход выполнен под <code>{me.id}</code>, "
+                                   f"а OWNER_ID = <code>{config.OWNER_ID}</code>.")
             return
         if not getattr(me, "premium", False):
-            await buyer.alert(bot, "Watcher: у аккаунта нет Telegram Premium; Premium-подарки купить не получится.")
+            await buyer.alert(bot, "⚠️ <b>На аккаунте нет Telegram Premium</b>\n\nPremium-подарки купить не получится.")
         while True:
             delay = POLL_SECONDS
             try:

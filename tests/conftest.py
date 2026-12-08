@@ -70,3 +70,31 @@ async def pool(pg_cluster):
         yield p
     finally:
         await p.close()
+
+
+@pytest.fixture(autouse=True)
+def every_alert_is_valid_html(monkeypatch):
+    """Alerts swallow send errors, so broken markup would silently lose a message about money."""
+    import bot
+    import buyer
+    from html_check import assert_html
+
+    bad = []
+
+    def wrap(module, name, pos):
+        real = getattr(module, name)
+
+        async def checked(*args, **kw):
+            try:
+                assert_html(args[pos])
+            except AssertionError as e:
+                bad.append(str(e))
+            return await real(*args, **kw)
+
+        monkeypatch.setattr(module, name, checked)
+
+    wrap(bot, "notify", 2)
+    wrap(buyer, "notify", 2)
+    wrap(buyer, "alert", 1)
+    yield
+    assert not bad

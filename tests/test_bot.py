@@ -17,6 +17,7 @@ from aiogram.types import Chat, Message, RefundedPayment, SuccessfulPayment, Upd
 import bot as botmod
 import config
 import db
+from html_check import assert_html
 
 OWNER = config.OWNER_ID
 USER = 555
@@ -35,6 +36,7 @@ def msg(text=None, uid=USER, **kw):
 
 
 def said(m):
+    assert_html(m.answer.await_args.args[0])
     return m.answer.await_args.args[0]
 
 
@@ -58,6 +60,7 @@ def d(monkeypatch):
         monkeypatch.setattr(db, n, AsyncMock(), raising=False)
     db.get_stars.return_value = 7
     db.get_auto.return_value = None
+    db.external_refund.return_value = None
     return db
 
 
@@ -81,7 +84,7 @@ async def test_bad_amount_keeps_state_and_no_invoice(bot, text):
     await botmod.topup_amount(m, bot, state)
     bot.send_invoice.assert_not_awaited()
     state.clear.assert_not_awaited()
-    assert "от 1 до 10000" in said(m)
+    assert "от 1 до 10\u00a0000" in said(m)
 
 
 @pytest.mark.parametrize("text,amount", [("1", 1), (" 250 ", 250), ("10000", 10000)])
@@ -225,7 +228,7 @@ async def test_status_warns_when_balance_below_liabilities(d, bot):
     await botmod.cmd_status(m, bot, POOL, task)
     t = said(m)
     assert "DRY_RUN" in t and "работает" in t and "40" in t and "ВНИМАНИЕ" in t
-    assert "refunding: 0" in t
+    assert "возвратов: <b>0</b>" in t
 
 
 async def test_status_ok_and_watcher_dead_and_balance_error(d, bot):
@@ -290,7 +293,7 @@ async def test_refund_unknown_error_stays_refunding(d, bot):
     bot.refund_star_payment.side_effect = TelegramNetworkError(MagicMock(spec=TelegramMethod), "timeout")
     m = await refund(d, bot)
     d.end_refund.assert_not_awaited()
-    assert "повторите /refund ch1" in said(m)
+    assert "<code>/refund ch1</code>" in said(m)
 
 
 # ---------- /resolve ----------
@@ -548,7 +551,7 @@ async def test_main_locks_before_schema_reconciles_before_polling(d, monkeypatch
         order.append(("poll", kw))
 
     monkeypatch.setattr(botmod.dp, "start_polling", polling)
-    monkeypatch.setattr(botmod, "Bot", lambda token: MagicMock(session=MagicMock(close=AsyncMock())))
+    monkeypatch.setattr(botmod, "Bot", lambda token, **kw: MagicMock(session=MagicMock(close=AsyncMock())))
     monkeypatch.setattr(botmod, "_stopping", False)
     await botmod.main()
     names = [o if isinstance(o, str) else o[0] for o in order]
