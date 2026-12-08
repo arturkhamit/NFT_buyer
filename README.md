@@ -62,6 +62,12 @@ Python 3.11+. Первый запуск только запоминает уже
 - Файл `owner.session` равен полному доступу к аккаунту: не коммитьте, не копируйте, права 600 (`*.session` в `.gitignore`).
 - `.env` содержит токен бота и пароль БД, тоже не коммитить.
 
+## Сервер (Docker)
+
+`Dockerfile` собирает образ, `compose.yml` запускает бота и PostgreSQL 18. Рядом с `compose.yml` на сервере лежат `.env` (`TAG`, `DB_PASSWORD`) и `bot.env` (обычный `.env` бота); оба с правами 600.
+Вход в аккаунт: `docker compose stop bot`, затем `docker compose run --rm --no-deps bot python watcher.py login` и `docker compose up -d`. Логи: `docker compose logs -f bot`.
+**Не запускайте бота одновременно на компьютере и на сервере**: у них разные базы, возможны двойные покупки.
+
 ## Тесты
 
 `.venv/bin/python -m pytest -q` (нужны бинарники PostgreSQL в `/usr/lib/postgresql/*/bin`: тесты поднимают временный кластер).

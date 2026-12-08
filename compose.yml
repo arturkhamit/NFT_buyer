@@ -1,0 +1,49 @@
+# Server only. Next to this file: .env (TAG, DB_PASSWORD) and bot.env (the bot's own .env).
+name: nft-buyer
+services:
+  bot:
+    image: nft-buyer:${TAG:?}
+    restart: unless-stopped
+    init: true
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:  # wins over bot.env
+      DB_HOST: db
+      DB_PORT: "5432"
+      DB_NAME: users_stars
+      DB_USER: nft_buyer
+      DB_PASSWORD: ${DB_PASSWORD:?}
+      SESSION_DIR: /data
+      AUTO_RESTART: "1"
+    volumes:
+      - ./bot.env:/app/.env:ro
+      - session:/data
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 384m
+    stop_grace_period: 45s
+    logging: &logging
+      driver: json-file
+      options: {max-size: 10m, max-file: "3"}
+  db:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: nft_buyer
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?}
+      POSTGRES_DB: users_stars
+    volumes:
+      - db:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "nft_buyer", "-d", "users_stars"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    mem_limit: 256m
+    logging: *logging
+volumes:
+  db:
+  session:

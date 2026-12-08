@@ -17,7 +17,7 @@ import db
 log = logging.getLogger("watcher")
 
 POLL_SECONDS = 3
-SESSION = str(Path(__file__).with_name("owner"))  # independent of the working directory
+SESSION = str(Path(os.getenv("SESSION_DIR") or Path(__file__).parent) / "owner")  # independent of the working directory
 GIFT_LIST_TIMEOUT = 30  # seconds; a hung poll must not freeze the loop
 
 # Last list from Telegram; reused on StarGiftsNotModified so open gifts keep being retried.

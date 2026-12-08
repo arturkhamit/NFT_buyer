@@ -1,0 +1,5 @@
+# Allowlist: secrets can never get into the image.
+*
+!*.py
+!schema.sql
+!requirements.txt

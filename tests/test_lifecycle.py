@@ -89,6 +89,12 @@ def test_exit_text(code, word):
     assert_html(app.exit_text(code))
 
 
+def test_exit_text_on_server_promises_restart(monkeypatch):
+    monkeypatch.setenv("AUTO_RESTART", "1")
+    assert "автоматически" in app.exit_text(1)
+    assert_html(app.exit_text(1))
+
+
 @pytest.fixture
 def told(monkeypatch):
     saved = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}

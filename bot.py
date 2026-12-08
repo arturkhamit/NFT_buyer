@@ -750,6 +750,8 @@ def exit_text(code: int) -> str | None:
     if code in (0, 130, -signal.SIGINT, -signal.SIGTERM):
         return "⏹ <b>Бот остановлен</b>\n\nЧтобы включить, запустите его снова."
     reason = f"сигнал {signal.Signals(-code).name}" if code < 0 else f"код {code}"
+    if os.getenv("AUTO_RESTART"):  # Docker starts it again
+        return f"🔴 <b>Бот упал</b> ({reason})\n\nПерезапускаюсь автоматически. Причина в логах на сервере."
     return (
         f"🔴 <b>Бот упал</b> ({reason})\n\nКоманды, платежи и покупки не работают, пока вы его не запустите. "
         "Причина в терминале."
