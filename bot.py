@@ -3,6 +3,10 @@ import contextlib
 import logging
 import os
 import re
+import signal
+import subprocess
+import sys
+from datetime import UTC, datetime, timedelta
 from html import escape
 
 from aiogram import Bot, Dispatcher, F, types
@@ -37,6 +41,8 @@ MIN_TOPUP, MAX_TOPUP = 1, 10000
 INT32_MAX = 2**31 - 1
 INT64_MAX = 2**63 - 1
 MAX_COPIES = 100  # one user with huge `copies` must not make every tick retry for thousands of rounds
+_started_at = None  # when polling began; older messages were sent while the bot was down
+_greeted: set[int] = set()  # users already told that the bot is back
 _stopping = False  # set on normal shutdown so the lock-lost handler stays quiet
 
 dp = Dispatcher()
@@ -111,6 +117,24 @@ async def notify(bot: Bot, chat_id: int, text: str) -> None:
 
 async def alert_owner(bot: Bot, text: str) -> None:
     await notify(bot, config.OWNER_ID, text)
+
+
+async def _greet_back(bot: Bot, user_id: int) -> None:
+    """Tell somebody who wrote while the bot was down that it is back, once per run."""
+    if user_id not in _greeted:
+        _greeted.add(user_id)
+        await notify(bot, user_id, "🟢 <b>Бот снова работает</b>\n\nИзвините за ожидание, отвечаю.")
+
+
+@dp.message.outer_middleware()
+async def greet_those_who_waited(handler, message: types.Message, data: dict):
+    # 5 s of slack for clock skew between Telegram and this computer.
+    if (
+        _started_at and message.text and message.from_user and message.chat.type == "private"
+        and message.date < _started_at - timedelta(seconds=5)
+    ):
+        await _greet_back(data["bot"], message.from_user.id)
+    return await handler(message, data)
 
 
 @dp.message.outer_middleware()
@@ -524,6 +548,19 @@ async def unknown_text(message: types.Message):
 dp.callback_query.filter(F.message.chat.type == "private")
 
 
+async def _ack(query: CallbackQuery, alert: str | None = None) -> None:
+    """Answer a button press. A press made while the bot was down can no longer be answered, only handled."""
+    try:
+        await query.answer(alert, show_alert=bool(alert))
+    except TelegramBadRequest as e:
+        if "query is too old" not in str(e):
+            raise
+        if _started_at and datetime.now(UTC) - _started_at < timedelta(minutes=2):
+            await _greet_back(query.bot, query.from_user.id)
+        if alert:
+            await query.message.answer(alert)
+
+
 async def _edit(query: CallbackQuery, text: str, markup: InlineKeyboardMarkup | None = None) -> None:
     """Replace the message under the button; if Telegram no longer allows it, send a new one."""
     if isinstance(query.message, types.Message):
@@ -538,20 +575,20 @@ async def _edit(query: CallbackQuery, text: str, markup: InlineKeyboardMarkup | 
 
 @dp.callback_query(F.data == "cancel")
 async def cb_cancel(query: CallbackQuery, state: FSMContext):
-    await query.answer()
+    await _ack(query)
     await state.clear()
     await _edit(query, "✖️ Отменено.")
 
 
 @dp.callback_query(F.data == "topup")
 async def cb_topup(query: CallbackQuery, state: FSMContext):
-    await query.answer()
+    await _ack(query)
     await cmd_create_invoice(query.message, state)
 
 
 @dp.callback_query(F.data.startswith("topup:"))
 async def cb_topup_amount(query: CallbackQuery, bot: Bot, state: FSMContext):
-    await query.answer()
+    await _ack(query)
     amount = _int(query.data.removeprefix("topup:"), MAX_TOPUP)
     if amount is None:
         return
@@ -561,7 +598,7 @@ async def cb_topup_amount(query: CallbackQuery, bot: Bot, state: FSMContext):
 
 @dp.callback_query(F.data == "auto:setup")
 async def cb_auto_setup(query: CallbackQuery, state: FSMContext):
-    await query.answer()
+    await _ack(query)
     await state.clear()
     await state.set_state(Auto.price)
     await _edit(query, *_auto_question("price"))
@@ -572,28 +609,28 @@ async def cb_auto_pick(query: CallbackQuery, state: FSMContext):
     step, _, raw = query.data.removeprefix("pick:").partition(":")
     value = _int(raw, AUTO_STEPS[step][2]) if step in AUTO_STEPS else None
     if value is None or await state.get_state() != f"Auto:{step}":
-        await query.answer("Эта кнопка устарела. Начните заново: /auto", show_alert=True)
+        await _ack(query, "Эта кнопка устарела. Начните заново: /auto")
         return
-    await query.answer()
+    await _ack(query)
     await _edit(query, *await _auto_answer(state, step, value))
 
 
 @dp.callback_query(F.data == "auto:on")
 async def cb_auto_on(query: CallbackQuery, state: FSMContext, pool):
     if await state.get_state() != Auto.confirm.state:
-        await query.answer("Эта кнопка устарела. Начните заново: /auto", show_alert=True)
+        await _ack(query, "Эта кнопка устарела. Начните заново: /auto")
         return
     data = await state.get_data()
     await state.clear()
     text = await _enable_auto(pool, query.from_user.id, data["price"], data["supply"], data["copies"])
-    await query.answer()
+    await _ack(query)
     await _edit(query, text, _inline([("➕ Пополнить", "topup", "success"), ("⏹ Выключить", "auto:off", "danger")]))
 
 
 @dp.callback_query(F.data == "auto:off")
 async def cb_auto_off(query: CallbackQuery, pool):
     await db.stop_auto(pool, query.from_user.id)
-    await query.answer()
+    await _ack(query)
     await _edit(query, AUTO_OFF_TEXT, _inline([("⚙️ Настроить", "auto:setup", "primary")]))
 
 
@@ -661,7 +698,7 @@ async def reconcile_payments(pool, bot: Bot) -> int:
 
 
 async def main():
-    global _stopping
+    global _started_at, _stopping
     import watcher
 
     logging.basicConfig(level=logging.INFO)
@@ -690,6 +727,7 @@ async def main():
         task = asyncio.create_task(_run_watcher(pool, bot, client))
         dp["pool"] = pool
         dp["watcher_task"] = task
+        _started_at = datetime.now(UTC)
         await dp.start_polling(bot, tasks_shutdown_timeout=10)  # handles SIGINT/SIGTERM
     finally:
         _stopping = True
@@ -705,5 +743,53 @@ async def main():
             await bot.session.close()
 
 
+def exit_text(code: int) -> str | None:
+    """What to tell the owner when the bot process ends."""
+    if code == db.ALREADY_RUNNING:
+        return None  # a second copy refused to start; the first one is fine
+    if code in (0, 130, -signal.SIGINT, -signal.SIGTERM):
+        return "⏹ <b>Бот остановлен</b>\n\nЧтобы включить, запустите его снова."
+    reason = f"сигнал {signal.Signals(-code).name}" if code < 0 else f"код {code}"
+    return (
+        f"🔴 <b>Бот упал</b> ({reason})\n\nКоманды, платежи и покупки не работают, пока вы его не запустите. "
+        "Причина в терминале."
+    )
+
+
+async def _tell_owner(text: str) -> None:
+    async with Bot(token=config.BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML)) as bot:
+        for _ in range(3):
+            try:
+                await bot.send_message(config.OWNER_ID, text, request_timeout=5)
+                return
+            except Exception as e:
+                log.warning("could not tell the owner that the bot ended: %s", type(e).__name__)
+                await asyncio.sleep(2)
+
+
+def supervise(cmd: list[str]) -> int:
+    """Run the bot as a child process and report its end: a crashed process cannot report itself."""
+    child = None
+
+    def stop(signum, _frame):
+        if child and signum != signal.SIGINT:  # Ctrl+C reaches the child directly from the terminal
+            child.terminate()
+
+    # Python handlers, not SIG_IGN: an ignored signal would stay ignored in the child.
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, stop)
+    child = subprocess.Popen(cmd)
+    code = child.wait()
+    if text := exit_text(code):
+        asyncio.run(_tell_owner(text))
+    return code
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    if sys.argv[1:] == ["--worker"]:
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)  # closed terminal: the parent asks for a clean stop instead
+        asyncio.run(main())
+    else:
+        logging.basicConfig(level=logging.INFO)
+        returncode = supervise([sys.executable, __file__, "--worker"])
+        sys.exit(returncode if returncode >= 0 else 128 - returncode)

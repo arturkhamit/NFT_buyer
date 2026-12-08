@@ -1,4 +1,5 @@
 import os
+import sys
 from pathlib import Path
 
 import asyncpg
@@ -9,6 +10,8 @@ import config
 _LOCK_INSTANCE = 0x4E465401
 _LOCK_OWNER_BUDGET = 0x4E465402
 _LOCK_SCHEMA = 0x4E465403
+
+ALREADY_RUNNING = 3  # exit code when another instance holds the lock
 
 # Statuses that occupy one of the user's copies / the owner's budget.
 _COPY_STATUSES = ("reserved", "sent", "unknown", "failed")
@@ -44,7 +47,8 @@ async def lock_instance(pool):
     conn = await asyncpg.connect(**_conn_kwargs())
     if not await conn.fetchval("SELECT pg_try_advisory_lock($1)", _LOCK_INSTANCE):
         await conn.close()
-        raise SystemExit("Another bot instance is already running (advisory lock is taken)")
+        print("Another bot instance is already running (advisory lock is taken)", file=sys.stderr)
+        raise SystemExit(ALREADY_RUNNING)
     return conn
 
 
