@@ -81,6 +81,19 @@ OWNER_COMMANDS = USER_COMMANDS + [
     BotCommand(command="resolve", description="Закрыть покупку: /resolve id sent|failed"),
 ]
 
+# Shown before "Start" (up to 512 characters) and in the bot's profile (up to 120). Plain text: no markup there.
+DESCRIPTION = (
+    "🎁 Охотник за подарками Telegram\n\n"
+    "Новые лимитированные подарки разбирают за минуты. Я слежу за выходом новых подарков и покупаю их "
+    "сразу, пока вы спите, работаете или просто не смотрите в телефон.\n\n"
+    "1️⃣ Пополните баланс звёздами\n"
+    "2️⃣ Выберите цену, тираж и количество\n"
+    "3️⃣ Получайте подарки автоматически\n\n"
+    "Не получилось купить: звёзды вернутся на баланс. Об аукционах просто сообщу.\n\n"
+    "Нажмите «Старт» 👇"
+)
+SHORT_DESCRIPTION = "🎁 Сам покупаю новые лимитированные подарки Telegram, как только они выходят. Пополните баланс и не пропускайте релизы."
+
 TOPUP_PRESETS = (50, 100, 500, 1000, 2500, 5000)
 # Auto-buy setup: step -> (question, preset values, upper bound)
 AUTO_STEPS = {
@@ -645,7 +658,7 @@ async def _run_watcher(pool, bot: Bot, client) -> None:
 
 
 async def setup_commands(bot: Bot) -> None:
-    """Command hints in the "/" menu; the owner's chat also gets the owner commands. Best effort."""
+    """Command hints in the "/" menu (the owner's chat also gets owner commands) and the bot description. Best effort."""
     for commands, scope in (
         (USER_COMMANDS, BotCommandScopeAllPrivateChats()),
         (OWNER_COMMANDS, BotCommandScopeChat(chat_id=config.OWNER_ID)),
@@ -654,6 +667,11 @@ async def setup_commands(bot: Bot) -> None:
             await bot.set_my_commands(commands, scope=scope, request_timeout=5)
         except Exception as e:  # e.g. the owner never pressed /start
             log.warning("set_my_commands failed: %s", type(e).__name__)
+    try:
+        await bot.set_my_description(DESCRIPTION, request_timeout=5)
+        await bot.set_my_short_description(SHORT_DESCRIPTION, request_timeout=5)
+    except Exception as e:
+        log.warning("setting the bot description failed: %s", type(e).__name__)
 
 
 def _lock_lost(_conn) -> None:

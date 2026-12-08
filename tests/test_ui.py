@@ -127,8 +127,14 @@ async def test_command_hints_hide_owner_commands_and_never_raise():
     await app.setup_commands(b)
     public, owner = [{c.command for c in call.args[0]} for call in b.set_my_commands.await_args_list]
     assert owner - public == {"status", "refund", "resolve"}
-    b.set_my_commands.side_effect = RuntimeError
+    b.set_my_description.assert_awaited_once_with(app.DESCRIPTION, request_timeout=5)
+    b.set_my_short_description.assert_awaited_once_with(app.SHORT_DESCRIPTION, request_timeout=5)
+    b.set_my_commands.side_effect = b.set_my_description.side_effect = RuntimeError
     await app.setup_commands(b)
+
+
+def test_descriptions_fit_telegram_limits():
+    assert len(app.DESCRIPTION) <= 512 and len(app.SHORT_DESCRIPTION) <= 120
 
 
 def test_gift_title_and_error_text_are_escaped():
