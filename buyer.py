@@ -82,7 +82,7 @@ async def alert(bot, text: str, key=None, every: float = 0) -> None:
     try:
         await bot.send_message(config.OWNER_ID, text, request_timeout=NOTIFY_TIMEOUT)
     except Exception:
-        log.exception("owner alert failed")
+        log.exception("owner alert failed; the message was: %s", text)
 
 
 async def notify(bot, user_id: int, text: str) -> None:

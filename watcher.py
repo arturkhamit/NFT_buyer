@@ -127,7 +127,7 @@ async def run(pool, bot, client) -> None:
             return
         me = await client.get_me()
         if me.id != config.OWNER_ID:
-            await buyer.alert(bot, "Watcher: сессия Telethon принадлежит не владельцу (id не совпадает). Остановлен.")
+            await buyer.alert(bot, f"Watcher: вход выполнен под id {me.id}, а OWNER_ID={config.OWNER_ID}. Остановлен.")
             return
         if not getattr(me, "premium", False):
             await buyer.alert(bot, "Watcher: у аккаунта нет Telegram Premium; Premium-подарки купить не получится.")
@@ -148,6 +148,10 @@ async def run(pool, bot, client) -> None:
 async def _login() -> None:
     client = make_client()
     await client.start()  # interactive: phone, code, 2FA
+    me = await client.get_me()
+    print(f"Вход выполнен, id аккаунта: {me.id}, Premium: {'да' if me.premium else 'нет'}")
+    if me.id != config.OWNER_ID:
+        print(f"OWNER_ID в .env сейчас {config.OWNER_ID}: замените на OWNER_ID={me.id}")
     _chmod_session()
     await client.disconnect()
 

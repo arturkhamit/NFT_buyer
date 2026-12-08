@@ -52,11 +52,12 @@ def payment(charge="ch1", amount=50, payload="topup", currency="XTR"):
 @pytest.fixture
 def d(monkeypatch):
     """Mock every db function the bot uses."""
-    names = ["external_refund", "payment_status", "credit_payment", "add_user", "get_stars", "set_auto", "stop_auto", "books", "begin_refund",
+    names = ["external_refund", "payment_status", "credit_payment", "add_user", "get_stars", "set_auto", "get_auto", "stop_auto", "books", "begin_refund",
              "end_refund", "settle"]
     for n in names:
         monkeypatch.setattr(db, n, AsyncMock(), raising=False)
     db.get_stars.return_value = 7
+    db.get_auto.return_value = None
     return db
 
 
@@ -158,7 +159,7 @@ async def test_auto_copies_capped(d):
     assert "100" in said(m)
 
 
-@pytest.mark.parametrize("args", [None, "", "1 2", "1 2 3 4", "a b c", "0 1 1", "1 -1 1", "1 2 2147483648", "1.5 2 3"])
+@pytest.mark.parametrize("args", ["1 2", "1 2 3 4", "a b c", "0 1 1", "1 -1 1", "1 2 2147483648", "1.5 2 3"])
 async def test_auto_bad_args(d, args):
     m = msg("/auto")
     await botmod.cmd_auto(m, cmd(args), POOL)
@@ -373,9 +374,10 @@ async def test_amount_text_in_state_creates_invoice(d, fbot, dp_pool):
     assert await botmod.dp.fsm.storage.get_state(key) is None
 
 
-async def test_plain_text_without_state_ignored(d, fbot, dp_pool):
+async def test_plain_text_without_state_gets_hint_only(d, fbot, dp_pool):
     await botmod.dp.feed_update(fbot, update(7004, text="30"))
-    assert fbot.calls == []
+    assert [type(c).__name__ for c in fbot.calls] == ["SendMessage"]
+    assert "/help" in fbot.calls[0].text
 
 
 async def test_pre_checkout_through_dispatcher(fbot, dp_pool):

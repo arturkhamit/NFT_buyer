@@ -94,6 +94,13 @@ async def set_auto(pool, user_id: int, max_price: int, max_supply: int, copies: 
     )
 
 
+async def get_auto(pool, user_id: int):
+    """max_price, max_supply, copies while auto-buying is on, else None."""
+    return await pool.fetchrow(
+        "SELECT max_price, max_supply, copies FROM users WHERE user_id = $1 AND auto_since IS NOT NULL", user_id
+    )
+
+
 async def stop_auto(pool, user_id: int) -> None:
     await pool.execute("UPDATE users SET auto_since = NULL WHERE user_id = $1", user_id)
 

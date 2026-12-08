@@ -6,10 +6,21 @@ import re
 
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.filters import Command, CommandObject
+from aiogram.filters import Command, CommandObject, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import LabeledPrice, PreCheckoutQuery
+from aiogram.types import (
+    BotCommand,
+    BotCommandScopeAllPrivateChats,
+    BotCommandScopeChat,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    LabeledPrice,
+    PreCheckoutQuery,
+    ReplyKeyboardMarkup,
+)
 
 import config
 import db
@@ -30,6 +41,43 @@ dp.message.filter((F.chat.type == "private") | F.successful_payment | F.refunded
 
 class Form(StatesGroup):
     top_up_stars_balance = State()
+
+
+class Auto(StatesGroup):
+    price = State()
+    supply = State()
+    copies = State()
+    confirm = State()
+
+
+BTN_BALANCE, BTN_TOPUP, BTN_AUTO, BTN_HELP = "💰 Баланс", "➕ Пополнить", "🎁 Автопокупка", "❓ Помощь"
+BTN_STATUS = "📊 Статус"  # owner only
+BUTTONS = {BTN_BALANCE, BTN_TOPUP, BTN_AUTO, BTN_HELP, BTN_STATUS}
+
+USER_COMMANDS = [
+    BotCommand(command="start", description="Главное меню"),
+    BotCommand(command="balance", description="Баланс и настройки"),
+    BotCommand(command="create_invoice", description="Пополнить баланс"),
+    BotCommand(command="auto", description="Настроить автопокупку"),
+    BotCommand(command="stop", description="Выключить автопокупку"),
+    BotCommand(command="help", description="Как это работает"),
+    BotCommand(command="paysupport", description="Помощь с платежом"),
+    BotCommand(command="cancel", description="Отменить ввод"),
+]
+OWNER_COMMANDS = USER_COMMANDS + [
+    BotCommand(command="status", description="Состояние бота"),
+    BotCommand(command="refund", description="Вернуть платёж: /refund charge_id"),
+    BotCommand(command="resolve", description="Закрыть покупку: /resolve id sent|failed"),
+]
+
+TOPUP_PRESETS = (50, 100, 500, 1000, 2500, 5000)
+# Auto-buy setup: step -> (question, preset values, upper bound)
+AUTO_STEPS = {
+    "price": ("Шаг 1 из 3. Сколько звёзд максимум платить за один подарок?", (100, 500, 1000, 5000), INT32_MAX),
+    "supply": ("Шаг 2 из 3. Какой тираж подходит? Чем он меньше, тем реже подарок.",
+               (1000, 10000, 100000, INT32_MAX), INT32_MAX),
+    "copies": ("Шаг 3 из 3. Сколько штук каждого подарка покупать?", (1, 2, 3, 5), MAX_COPIES),
+}
 
 
 def _int(text: str, high: int) -> int | None:
@@ -57,9 +105,9 @@ async def alert_owner(bot: Bot, text: str) -> None:
 
 @dp.message.outer_middleware()
 async def clear_state_on_command(handler, message: types.Message, data: dict):
-    # A command typed while waiting for the amount is a command, not an amount.
+    # A command or menu button pressed while waiting for a number is not that number.
     state: FSMContext | None = data.get("state")
-    if state and message.text and message.text.startswith("/") and await state.get_state():
+    if state and message.text and (message.text.startswith("/") or message.text in BUTTONS) and await state.get_state():
         await state.clear()
     return await handler(message, data)
 
@@ -137,21 +185,83 @@ async def process_pre_checkout_query(query: PreCheckoutQuery, bot: Bot):
     await bot.answer_pre_checkout_query(query.id, ok=True)
 
 
-@dp.message(Command("start"))
-async def cmd_start(message: types.Message, pool):
-    await db.add_user(pool, message.from_user.id)
-    stars = await db.get_stars(pool, message.from_user.id)
-    await message.answer(
-        f"Вы зарегистрированы. Баланс: {stars} Stars.\n"
-        "/create_invoice: пополнить\n/balance: баланс\n"
-        "/auto <макс. цена> <макс. тираж> <штук>: автопокупка лимитных подарков\n"
-        "/stop: выключить автопокупку\n/paysupport: поддержка по платежам"
+def _menu(user_id: int) -> ReplyKeyboardMarkup:
+    rows = [[BTN_BALANCE, BTN_TOPUP], [BTN_AUTO, BTN_HELP]]
+    if user_id == config.OWNER_ID:
+        rows.append([BTN_STATUS])
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text=t) for t in row] for row in rows], resize_keyboard=True, is_persistent=True
     )
 
 
+def _inline(*rows) -> InlineKeyboardMarkup:
+    """Rows of (text, callback_data)."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text=t, callback_data=d) for t, d in row] for row in rows]
+    )
+
+
+def _auto_text(price: int, supply: int, copies: int) -> str:
+    return (
+        f"• цена: до {price} ⭐\n"
+        f"• тираж: {'любой' if supply == INT32_MAX else f'до {supply}'}\n"
+        f"• количество: {copies} шт. каждого подарка"
+    )
+
+
+def _dry_run_note() -> str:
+    return "\n\n🧪 Тестовый режим: бот пока ничего не покупает." if config.DRY_RUN else ""
+
+
+@dp.message(Command("start"))
+async def cmd_start(message: types.Message, pool):
+    user_id = message.from_user.id
+    await db.add_user(pool, user_id)
+    stars = await db.get_stars(pool, user_id)
+    await message.answer(
+        "👋 Привет! Я сам покупаю новые лимитированные подарки Telegram, как только они выходят.\n\n"
+        f"1. Пополните баланс: «{BTN_TOPUP}»\n"
+        f"2. Выберите, что покупать: «{BTN_AUTO}»\n"
+        "3. Готово: о каждой покупке я напишу\n\n"
+        f"Ваш баланс: {stars} ⭐" + _dry_run_note(),
+        reply_markup=_menu(user_id),
+    )
+
+
+@dp.message(Command("help"))
+@dp.message(F.text == BTN_HELP)
+async def cmd_help(message: types.Message):
+    await message.answer(
+        "❓ Как это работает\n\n"
+        "Когда выходит новый лимитированный подарок, подходящий под ваши настройки, я покупаю его вам "
+        "за звёзды с вашего баланса в боте.\n\n"
+        "• Если Telegram откажет в покупке, звёзды вернутся на баланс.\n"
+        "• Подарок достаётся не всегда: тираж может закончиться.\n"
+        "• Об аукционах я только сообщаю, ставки не делаю.\n\n"
+        "Команды\n"
+        "/balance: баланс и настройки\n/create_invoice: пополнить баланс\n/auto: настроить автопокупку\n"
+        "/stop: выключить автопокупку\n/paysupport: помощь с платежом\n/cancel: отменить ввод" + _dry_run_note(),
+        reply_markup=_menu(message.from_user.id),
+    )
+
+
+@dp.message(Command("cancel"))
+async def cmd_cancel(message: types.Message):
+    # The middleware has already cleared the state.
+    await message.answer("Отменено.", reply_markup=_menu(message.from_user.id))
+
+
 @dp.message(Command("balance"))
+@dp.message(F.text == BTN_BALANCE)
 async def cmd_balance(message: types.Message, pool):
-    await message.answer(f"Баланс: {await db.get_stars(pool, message.from_user.id)} Stars.")
+    user_id = message.from_user.id
+    auto = await db.get_auto(pool, user_id)
+    text = f"💰 Баланс: {await db.get_stars(pool, user_id)} ⭐\n\n"
+    text += "🎁 Автопокупка включена:\n" + _auto_text(*auto) if auto else "🎁 Автопокупка выключена"
+    await message.answer(
+        text + _dry_run_note(),
+        reply_markup=_inline([("➕ Пополнить", "topup"), ("⚙️ Автопокупка", "auto:setup")]),
+    )
 
 
 @dp.message(Command("paysupport"))
@@ -163,47 +273,73 @@ async def cmd_paysupport(message: types.Message):
 
 
 @dp.message(Command("create_invoice"))
+@dp.message(F.text == BTN_TOPUP)
 async def cmd_create_invoice(message: types.Message, state: FSMContext):
-    await message.answer(f"Напишите сумму пополнения в Stars: целое число от {MIN_TOPUP} до {MAX_TOPUP}.")
+    buttons = [(f"{n} ⭐", f"topup:{n}") for n in TOPUP_PRESETS]
     await state.set_state(Form.top_up_stars_balance)
+    await message.answer(
+        f"➕ На сколько звёзд пополнить баланс?\nВыберите сумму или напишите свою: от {MIN_TOPUP} до {MAX_TOPUP}.",
+        reply_markup=_inline(buttons[:3], buttons[3:], [("✖️ Отмена", "cancel")]),
+    )
 
 
 @dp.message(Command("auto"))
-async def cmd_auto(message: types.Message, command: CommandObject, pool):
-    parts = (command.args or "").split()
+@dp.message(F.text == BTN_AUTO)
+async def cmd_auto(message: types.Message, command: CommandObject | None = None, pool=None):
+    args = command.args if command else None
+    if not args:
+        auto = await db.get_auto(pool, message.from_user.id)
+        if auto:
+            await message.answer(
+                "🎁 Автопокупка включена:\n" + _auto_text(*auto) + _dry_run_note(),
+                reply_markup=_inline([("⚙️ Изменить", "auto:setup"), ("⏹ Выключить", "auto:off")]),
+            )
+        else:
+            await message.answer(
+                "🎁 Автопокупка выключена.\nОтветьте на три вопроса, и я начну покупать подходящие подарки."
+                + _dry_run_note(),
+                reply_markup=_inline([("⚙️ Настроить", "auto:setup")]),
+            )
+        return
+    parts = args.split()
     vals = [_int(p, INT32_MAX) for p in parts]
     if len(parts) != 3 or None in vals:
         await message.answer(
             "Использование: /auto <макс. цена в Stars> <макс. тираж> <сколько штук каждого подарка>\n"
-            "Пример: /auto 500 10000 2\nВсе три числа: целые, от 1 до 2147483647."
+            "Пример: /auto 500 10000 2\n\nПроще: отправьте /auto без чисел, и я всё спрошу."
         )
         return
     price, supply, copies = vals
     if copies > MAX_COPIES:
         await message.answer(f"Слишком много штук: максимум {MAX_COPIES} каждого подарка.")
         return
-    await db.set_auto(pool, message.from_user.id, price, supply, copies)
+    await message.answer(await _enable_auto(pool, message.from_user.id, price, supply, copies))
+
+
+async def _enable_auto(pool, user_id: int, price: int, supply: int, copies: int) -> str:
+    await db.set_auto(pool, user_id, price, supply, copies)
     text = (
-        f"Автопокупка включена: цена до {price}, тираж до {supply}, по {copies} шт. каждого подарка.\n"
-        "Подарки покупаются автоматически с вашего баланса в боте (/create_invoice)."
+        "✅ Автопокупка включена:\n" + _auto_text(price, supply, copies)
+        + "\n\nПодарки покупаются автоматически с вашего баланса в боте."
     )
-    if _is_owner(message):
+    if user_id == config.OWNER_ID:
         budget = config.OWNER_STARS_BUDGET
         text += (
             "\nPremium-подарки оплачиваются с ваших личных Stars в пределах "
             f"OWNER_STARS_BUDGET ({budget}"
             + ("; сейчас выключено)." if budget == 0 else ").")
         )
-    await message.answer(text)
+    return text + _dry_run_note()
 
 
 @dp.message(Command("stop"))
 async def cmd_stop(message: types.Message, pool):
     await db.stop_auto(pool, message.from_user.id)
-    await message.answer("Автопокупка выключена.")
+    await message.answer("⏹ Автопокупка выключена. Звёзды остались на балансе.")
 
 
 @dp.message(Command("status"))
+@dp.message(F.text == BTN_STATUS)
 async def cmd_status(message: types.Message, bot: Bot, pool, watcher_task=None):
     if not _is_owner(message):
         return
@@ -281,22 +417,147 @@ async def cmd_resolve(message: types.Message, command: CommandObject, pool):
         await message.answer(f"Покупка {pid} не найдена или не в статусе unknown.")
 
 
-@dp.message(Form.top_up_stars_balance)
-async def topup_amount(message: types.Message, bot: Bot, state: FSMContext):
-    amount = _int((message.text or "").strip(), MAX_TOPUP)
-    if amount is None:
-        await message.answer(f"Нужно целое число от {MIN_TOPUP} до {MAX_TOPUP}. Попробуйте ещё раз.")
-        return
-    await state.clear()
+async def _send_invoice(bot: Bot, chat_id: int, amount: int) -> None:
     await bot.send_invoice(
-        chat_id=message.chat.id,
-        title="Stars в боте",
+        chat_id=chat_id,
+        title="Пополнение баланса",
         description=f"Пополнение баланса на {amount} Stars",
         payload=PAYLOAD,
         start_parameter="topup",
         currency="XTR",
         prices=[LabeledPrice(label="Stars", amount=amount)],
     )
+
+
+@dp.message(Form.top_up_stars_balance)
+async def topup_amount(message: types.Message, bot: Bot, state: FSMContext):
+    amount = _int((message.text or "").strip(), MAX_TOPUP)
+    if amount is None:
+        await message.answer(f"Нужно целое число от {MIN_TOPUP} до {MAX_TOPUP}. Попробуйте ещё раз или /cancel.")
+        return
+    await state.clear()
+    await _send_invoice(bot, message.chat.id, amount)
+
+
+def _auto_question(step: str) -> tuple[str, InlineKeyboardMarkup]:
+    question, presets, _ = AUTO_STEPS[step]
+    buttons = [("Любой" if n == INT32_MAX else str(n), f"pick:{step}:{n}") for n in presets]
+    return question + "\nВыберите или напишите число.", _inline(buttons, [("✖️ Отмена", "cancel")])
+
+
+async def _auto_answer(state: FSMContext, step: str, value: int) -> tuple[str, InlineKeyboardMarkup]:
+    """Store the answer and return the next question (or the confirmation)."""
+    data = await state.update_data({step: value})
+    steps = list(AUTO_STEPS)
+    if step != steps[-1]:
+        following = steps[steps.index(step) + 1]
+        await state.set_state(getattr(Auto, following))
+        return _auto_question(following)
+    await state.set_state(Auto.confirm)
+    total = data["price"] * data["copies"]
+    return (
+        "Проверьте настройки:\n" + _auto_text(*(data[s] for s in steps))
+        + f"\n\nОдин подарок обойдётся максимум в {total} ⭐ ({data['copies']} шт.), "
+        "но не больше, чем есть на балансе.",
+        _inline([("✅ Включить", "auto:on")], [("🔄 Заново", "auto:setup"), ("✖️ Отмена", "cancel")]),
+    )
+
+
+@dp.message(StateFilter(Auto.price, Auto.supply, Auto.copies))
+async def auto_typed(message: types.Message, state: FSMContext):
+    step = (await state.get_state()).split(":")[1]
+    high = AUTO_STEPS[step][2]
+    value = _int((message.text or "").strip(), high)
+    if value is None:
+        await message.answer(f"Нужно целое число от 1 до {high}. Попробуйте ещё раз или /cancel.")
+        return
+    text, markup = await _auto_answer(state, step, value)
+    await message.answer(text, reply_markup=markup)
+
+
+@dp.message(F.text)
+async def unknown_text(message: types.Message):
+    await message.answer("Не понял 🤔 Выберите действие в меню или откройте /help.",
+                         reply_markup=_menu(message.from_user.id))
+
+
+# ---------- inline buttons ----------
+
+dp.callback_query.filter(F.message.chat.type == "private")
+
+
+async def _edit(query: CallbackQuery, text: str, markup: InlineKeyboardMarkup | None = None) -> None:
+    """Replace the message under the button; if Telegram no longer allows it, send a new one."""
+    if isinstance(query.message, types.Message):
+        try:
+            await query.message.edit_text(text, reply_markup=markup)
+            return
+        except TelegramBadRequest as e:
+            if "not modified" in str(e):
+                return
+    await query.message.answer(text, reply_markup=markup)
+
+
+@dp.callback_query(F.data == "cancel")
+async def cb_cancel(query: CallbackQuery, state: FSMContext):
+    await query.answer()
+    await state.clear()
+    await _edit(query, "Отменено.")
+
+
+@dp.callback_query(F.data == "topup")
+async def cb_topup(query: CallbackQuery, state: FSMContext):
+    await query.answer()
+    await cmd_create_invoice(query.message, state)
+
+
+@dp.callback_query(F.data.startswith("topup:"))
+async def cb_topup_amount(query: CallbackQuery, bot: Bot, state: FSMContext):
+    await query.answer()
+    amount = _int(query.data.removeprefix("topup:"), MAX_TOPUP)
+    if amount is None:
+        return
+    await state.clear()
+    await _send_invoice(bot, query.from_user.id, amount)
+
+
+@dp.callback_query(F.data == "auto:setup")
+async def cb_auto_setup(query: CallbackQuery, state: FSMContext):
+    await query.answer()
+    await state.clear()
+    await state.set_state(Auto.price)
+    await _edit(query, *_auto_question("price"))
+
+
+@dp.callback_query(F.data.startswith("pick:"))
+async def cb_auto_pick(query: CallbackQuery, state: FSMContext):
+    step, _, raw = query.data.removeprefix("pick:").partition(":")
+    value = _int(raw, AUTO_STEPS[step][2]) if step in AUTO_STEPS else None
+    if value is None or await state.get_state() != f"Auto:{step}":
+        await query.answer("Эта кнопка устарела. Начните заново: /auto", show_alert=True)
+        return
+    await query.answer()
+    await _edit(query, *await _auto_answer(state, step, value))
+
+
+@dp.callback_query(F.data == "auto:on")
+async def cb_auto_on(query: CallbackQuery, state: FSMContext, pool):
+    if await state.get_state() != Auto.confirm.state:
+        await query.answer("Эта кнопка устарела. Начните заново: /auto", show_alert=True)
+        return
+    data = await state.get_data()
+    await state.clear()
+    text = await _enable_auto(pool, query.from_user.id, data["price"], data["supply"], data["copies"])
+    await query.answer()
+    await _edit(query, text, _inline([("➕ Пополнить", "topup"), ("⏹ Выключить", "auto:off")]))
+
+
+@dp.callback_query(F.data == "auto:off")
+async def cb_auto_off(query: CallbackQuery, pool):
+    await db.stop_auto(pool, query.from_user.id)
+    await query.answer()
+    await _edit(query, "⏹ Автопокупка выключена. Звёзды остались на балансе.",
+                _inline([("⚙️ Настроить", "auto:setup")]))
 
 
 async def _run_watcher(pool, bot: Bot, client) -> None:
@@ -307,6 +568,18 @@ async def _run_watcher(pool, bot: Bot, client) -> None:
     except Exception as e:
         log.exception("watcher died")
         await alert_owner(bot, f"Watcher упал ({type(e).__name__}). Платежи работают, покупки нет. Смотрите логи.")
+
+
+async def setup_commands(bot: Bot) -> None:
+    """Command hints in the "/" menu; the owner's chat also gets the owner commands. Best effort."""
+    for commands, scope in (
+        (USER_COMMANDS, BotCommandScopeAllPrivateChats()),
+        (OWNER_COMMANDS, BotCommandScopeChat(chat_id=config.OWNER_ID)),
+    ):
+        try:
+            await bot.set_my_commands(commands, scope=scope, request_timeout=5)
+        except Exception as e:  # e.g. the owner never pressed /start
+            log.warning("set_my_commands failed: %s", type(e).__name__)
 
 
 def _lock_lost(_conn) -> None:
@@ -376,6 +649,7 @@ async def main():
         except Exception as e:
             log.exception("payment reconciliation failed")
             await alert_owner(bot, f"Сверка платежей при старте не удалась ({type(e).__name__}). Старт продолжается.")
+        await setup_commands(bot)
         task = asyncio.create_task(_run_watcher(pool, bot, client))
         dp["pool"] = pool
         dp["watcher_task"] = task
